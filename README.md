@@ -82,18 +82,3 @@ For full native OCR verification (including C/Rust ABI layout and Unicode path t
 gooosnip is licensed under the [MIT License](LICENSE). Third-party software,
 OCR models and dictionaries retain their own licenses; see
 [third-party notices](THIRD_PARTY_NOTICES.md).
-
-## Project Layout
-
-```text
-.
-├── Cargo.toml
-├── LICENSE
-├── THIRD_PARTY_NOTICES.md
-├── src/            # Windows app source
-├── ocr/            # Offline OCR library & verification scripts
-├── scripts/        # Release packaging script (package.ps1)
-├── docs/           # Preview screenshots
-├── README.md
-└── README.zh-CN.md
-```

@@ -81,18 +81,3 @@ cargo build --locked --release
 
 gooosnip 自身采用 [MIT 许可证](LICENSE)。第三方软件、OCR 模型和字典保留各自的许可证，
 详见[第三方声明](THIRD_PARTY_NOTICES.md)。
-
-## 目录结构
-
-```text
-.
-├── Cargo.toml
-├── LICENSE
-├── THIRD_PARTY_NOTICES.md
-├── src/            # Windows 主程序源码
-├── ocr/            # 离线 OCR 封装与验证脚本
-├── scripts/        # 发布打包脚本（package.ps1）
-├── docs/           # 效果预览图
-├── README.md
-└── README.zh-CN.md
-```
