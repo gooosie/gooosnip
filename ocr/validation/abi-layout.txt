@@ -1,0 +1,17 @@
+options.size=168
+options.det_mean=64
+options.rec_fast_mode=124
+options.model_type=128
+options.use_cls=132
+options.cls_model=160
+image.size=16
+image.rgb=8
+text.size=64
+text.box=28
+result.size=16
+result.count=8
+cpu.size=44
+cpu.active_isa=28
+word.size=48
+word.box=16
+words.size=16

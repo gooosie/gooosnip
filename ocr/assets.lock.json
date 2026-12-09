@@ -1,0 +1,28 @@
+{
+  "engine": {
+    "version": "v5.0.0a17",
+    "commit": "fc1173364cac4ad1423f21200cfc75ecb3ddfe12",
+    "file": "RapidOCRLite-SDK-win_amd64-5.0.0a17.zip",
+    "url": "https://github.com/RapidAI/RapidOCRLite/releases/download/v5.0.0a17/RapidOCRLite-SDK-win_amd64-5.0.0a17.zip",
+    "sha256": "401bd650d4747485dd94efa42c3ca42378d0318bd1d91047dd0985277c2a74e0",
+    "dll_sha256": "01e3e2fda776e47f6a5fc0bede81b461f858600a0542e8a50969e26f13dab2a3",
+    "header_sha256": "c951b88c47dff0dd3537edcfb24badcdd3eea05453f4617445a29aea85b3abd1"
+  },
+  "models": [
+    {
+      "file": "PP-OCRv6_det_small.onnx",
+      "url": "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx/PP-OCRv6/det/PP-OCRv6_det_small.onnx",
+      "sha256": "090f04abcd9d9a7498bc4ebf677e4cb9bdce1fe4197ddb7e529f1ef44e1ff94f"
+    },
+    {
+      "file": "PP-OCRv6_rec_small.onnx",
+      "url": "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx/PP-OCRv6/rec/PP-OCRv6_rec_small.onnx",
+      "sha256": "6f327246b50388f3c176ae304bd95767ea6dc0c9ae92153ef8cbe210b3c14884"
+    },
+    {
+      "file": "ppocrv6_dict.txt",
+      "url": "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/paddle/PP-OCRv6/rec/PP-OCRv6_rec_small/ppocrv6_dict.txt",
+      "sha256": "b5f2bfe2bdd9448429e3e82b51c789775d9b42f2403d082b00662eb77e401c5d"
+    }
+  ]
+}

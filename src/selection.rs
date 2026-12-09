@@ -1,0 +1,534 @@
+//! Selection interaction in physical screenshot pixels, without window handles.
+use windows::Win32::Foundation::{POINT, RECT};
+
+const MIN_SIZE: i32 = 3;
+const HIT_RADIUS: i32 = 6;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Hit {
+    Draw,
+    Move,
+    Left,
+    Right,
+    Top,
+    Bottom,
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+#[derive(Clone, Copy)]
+struct Drag {
+    hit: Hit,
+    start: POINT,
+    original: RECT,
+}
+
+#[derive(Clone, Copy)]
+struct WindowPress {
+    start: POINT,
+    candidate: Option<RECT>,
+    threshold: POINT,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Selection {
+    width: i32,
+    height: i32,
+    rect: Option<RECT>,
+    drag: Option<Drag>,
+    preview: Option<RECT>,
+    window_press: Option<WindowPress>,
+}
+
+impl Selection {
+    pub(crate) fn new(width: i32, height: i32) -> Self {
+        Self {
+            width,
+            height,
+            rect: None,
+            drag: None,
+            preview: None,
+            window_press: None,
+        }
+    }
+
+    pub(crate) fn rect(&self) -> Option<RECT> {
+        self.rect.or(self.preview)
+    }
+
+    pub(crate) fn is_dragging(&self) -> bool {
+        self.drag.is_some() || self.window_press.is_some()
+    }
+
+    pub(crate) fn show_handles(&self) -> bool {
+        self.rect.is_some_and(valid_rect) && !matches!(self.drag, Some(Drag { hit: Hit::Draw, .. }))
+    }
+
+    pub(crate) fn confirmed_rect(&self) -> Option<RECT> {
+        if self.is_dragging() {
+            None
+        } else {
+            self.rect.filter(|rect| valid_rect(*rect))
+        }
+    }
+
+    pub(crate) fn cursor_hit(&self, point: POINT) -> Hit {
+        self.drag
+            .map_or_else(|| self.hit_test(point), |drag| drag.hit)
+    }
+
+    pub(crate) fn hit_test(&self, point: POINT) -> Hit {
+        let Some(rect) = self.rect else {
+            return Hit::Draw;
+        };
+        if point.x < rect.left.saturating_sub(HIT_RADIUS)
+            || point.x > rect.right.saturating_add(HIT_RADIUS)
+            || point.y < rect.top.saturating_sub(HIT_RADIUS)
+            || point.y > rect.bottom.saturating_add(HIT_RADIUS)
+        {
+            return Hit::Draw;
+        }
+        // For tiny selections the edge hit areas overlap; choose the nearer
+        // edge so both sides remain reachable.
+        let left_distance = point.x.abs_diff(rect.left);
+        let right_distance = point.x.abs_diff(rect.right);
+        let top_distance = point.y.abs_diff(rect.top);
+        let bottom_distance = point.y.abs_diff(rect.bottom);
+        let left = left_distance <= HIT_RADIUS as u32 && left_distance <= right_distance;
+        let right = right_distance <= HIT_RADIUS as u32 && right_distance < left_distance;
+        let top = top_distance <= HIT_RADIUS as u32 && top_distance <= bottom_distance;
+        let bottom = bottom_distance <= HIT_RADIUS as u32 && bottom_distance < top_distance;
+        match (left, right, top, bottom) {
+            (true, _, true, _) => Hit::TopLeft,
+            (_, true, true, _) => Hit::TopRight,
+            (true, _, _, true) => Hit::BottomLeft,
+            (_, true, _, true) => Hit::BottomRight,
+            (true, _, _, _) => Hit::Left,
+            (_, true, _, _) => Hit::Right,
+            (_, _, true, _) => Hit::Top,
+            (_, _, _, true) => Hit::Bottom,
+            _ => Hit::Move,
+        }
+    }
+
+    pub(crate) fn begin(&mut self, point: POINT) {
+        self.preview = None;
+        self.window_press = None;
+        let point = self.clamp_point(point);
+        let hit = self.hit_test(point);
+        let original = if hit == Hit::Draw {
+            let rect = RECT {
+                left: point.x,
+                top: point.y,
+                right: point.x,
+                bottom: point.y,
+            };
+            self.rect = Some(rect);
+            rect
+        } else {
+            self.rect.unwrap_or_default()
+        };
+        self.drag = Some(Drag {
+            hit,
+            start: point,
+            original,
+        });
+    }
+
+    /// Preview is visual only: it has no handles, toolbar or editable interior.
+    /// Once a selection is committed, hovering never replaces the user's edits.
+    pub(crate) fn preview_window(&mut self, candidate: Option<RECT>) -> bool {
+        if self.rect.is_some() || self.is_dragging() {
+            return false;
+        }
+        let candidate = candidate.filter(|rect| valid_rect(*rect));
+        let changed = self.preview != candidate;
+        self.preview = candidate;
+        changed
+    }
+
+    pub(crate) fn begin_with_window(
+        &mut self,
+        point: POINT,
+        candidate: Option<RECT>,
+        threshold: POINT,
+    ) {
+        if self.hit_test(point) != Hit::Draw {
+            self.begin(point);
+            return;
+        }
+        self.rect = None;
+        self.drag = None;
+        self.preview = candidate.filter(|rect| valid_rect(*rect));
+        self.window_press = Some(WindowPress {
+            start: self.clamp_point(point),
+            candidate: self.preview,
+            threshold: POINT {
+                x: threshold.x.max(1),
+                y: threshold.y.max(1),
+            },
+        });
+    }
+
+    pub(crate) fn update(&mut self, point: POINT) {
+        let point = self.clamp_point(point);
+        if let Some(press) = self.window_press {
+            if point.x.abs_diff(press.start.x) <= press.threshold.x as u32
+                && point.y.abs_diff(press.start.y) <= press.threshold.y as u32
+            {
+                return;
+            }
+            // Once the drag threshold is crossed, this gesture stays a free
+            // selection, even if the pointer returns close to its starting point.
+            self.begin(press.start);
+        }
+        let Some(drag) = self.drag else {
+            return;
+        };
+        let dx = point.x - drag.start.x;
+        let dy = point.y - drag.start.y;
+        let mut rect = drag.original;
+        match drag.hit {
+            Hit::Draw => rect = normalized_rect(drag.start, point),
+            Hit::Move => {
+                let width = rect.right - rect.left;
+                let height = rect.bottom - rect.top;
+                rect.left = rect.left.saturating_add(dx).clamp(0, self.width - width);
+                rect.top = rect.top.saturating_add(dy).clamp(0, self.height - height);
+                rect.right = rect.left + width;
+                rect.bottom = rect.top + height;
+            }
+            hit => {
+                if matches!(hit, Hit::Left | Hit::TopLeft | Hit::BottomLeft) {
+                    rect.left = rect.left.saturating_add(dx).clamp(0, rect.right - MIN_SIZE);
+                }
+                if matches!(hit, Hit::Right | Hit::TopRight | Hit::BottomRight) {
+                    rect.right = rect
+                        .right
+                        .saturating_add(dx)
+                        .clamp(rect.left + MIN_SIZE, self.width);
+                }
+                if matches!(hit, Hit::Top | Hit::TopLeft | Hit::TopRight) {
+                    rect.top = rect.top.saturating_add(dy).clamp(0, rect.bottom - MIN_SIZE);
+                }
+                if matches!(hit, Hit::Bottom | Hit::BottomLeft | Hit::BottomRight) {
+                    rect.bottom = rect
+                        .bottom
+                        .saturating_add(dy)
+                        .clamp(rect.top + MIN_SIZE, self.height);
+                }
+            }
+        }
+        self.rect = Some(rect);
+    }
+
+    pub(crate) fn end(&mut self, point: POINT) {
+        if !self.is_dragging() {
+            return;
+        }
+        self.update(point);
+        if let Some(press) = self.window_press {
+            self.rect = press.candidate;
+        }
+        self.stop_drag();
+        self.rect = self.rect.filter(|rect| valid_rect(*rect));
+    }
+
+    pub(crate) fn stop_drag(&mut self) {
+        self.drag = None;
+        self.preview = None;
+        self.window_press = None;
+    }
+
+    fn clamp_point(&self, point: POINT) -> POINT {
+        POINT {
+            x: point.x.clamp(0, self.width),
+            y: point.y.clamp(0, self.height),
+        }
+    }
+}
+
+fn valid_rect(rect: RECT) -> bool {
+    rect.right - rect.left >= MIN_SIZE && rect.bottom - rect.top >= MIN_SIZE
+}
+
+fn normalized_rect(start: POINT, end: POINT) -> RECT {
+    RECT {
+        left: start.x.min(end.x),
+        top: start.y.min(end.y),
+        right: start.x.max(end.x),
+        bottom: start.y.max(end.y),
+    }
+}
+
+pub(crate) fn handle_points(rect: RECT) -> [POINT; 8] {
+    let middle_x = rect.left + (rect.right - rect.left) / 2;
+    let middle_y = rect.top + (rect.bottom - rect.top) / 2;
+    [
+        POINT {
+            x: rect.left,
+            y: rect.top,
+        },
+        POINT {
+            x: middle_x,
+            y: rect.top,
+        },
+        POINT {
+            x: rect.right,
+            y: rect.top,
+        },
+        POINT {
+            x: rect.right,
+            y: middle_y,
+        },
+        POINT {
+            x: rect.right,
+            y: rect.bottom,
+        },
+        POINT {
+            x: middle_x,
+            y: rect.bottom,
+        },
+        POINT {
+            x: rect.left,
+            y: rect.bottom,
+        },
+        POINT {
+            x: rect.left,
+            y: middle_y,
+        },
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn point(x: i32, y: i32) -> POINT {
+        POINT { x, y }
+    }
+
+    fn bounds(rect: Option<RECT>) -> Option<(i32, i32, i32, i32)> {
+        rect.map(|rect| (rect.left, rect.top, rect.right, rect.bottom))
+    }
+
+    fn ready() -> Selection {
+        let mut selection = Selection::new(100, 80);
+        selection.begin(point(20, 20));
+        selection.end(point(70, 60));
+        selection
+    }
+
+    #[test]
+    fn releasing_a_new_selection_keeps_it_ready_for_confirmation() {
+        let mut selection = Selection::new(100, 80);
+        selection.begin(point(70, 60));
+        selection.update(point(20, 20));
+        assert!(selection.confirmed_rect().is_none());
+        assert!(!selection.show_handles());
+        selection.end(point(20, 20));
+        assert!(!selection.is_dragging());
+        assert!(selection.show_handles());
+        assert_eq!(bounds(selection.confirmed_rect()), Some((20, 20, 70, 60)));
+    }
+
+    #[test]
+    fn dragging_in_all_four_directions_produces_the_same_bounds() {
+        for (start, end) in [
+            ((20, 20), (70, 60)),
+            ((70, 60), (20, 20)),
+            ((70, 20), (20, 60)),
+            ((20, 60), (70, 20)),
+        ] {
+            let mut selection = Selection::new(100, 80);
+            selection.begin(point(start.0, start.1));
+            selection.end(point(end.0, end.1));
+            assert_eq!(bounds(selection.confirmed_rect()), Some((20, 20, 70, 60)));
+        }
+    }
+
+    #[test]
+    fn all_eight_handles_and_the_interior_have_distinct_hits() {
+        let selection = ready();
+        let expected = [
+            Hit::TopLeft,
+            Hit::Top,
+            Hit::TopRight,
+            Hit::Right,
+            Hit::BottomRight,
+            Hit::Bottom,
+            Hit::BottomLeft,
+            Hit::Left,
+        ];
+        for (point, hit) in handle_points(selection.rect().unwrap())
+            .into_iter()
+            .zip(expected)
+        {
+            assert_eq!(selection.hit_test(point), hit);
+        }
+        assert_eq!(selection.hit_test(point(45, 40)), Hit::Move);
+        assert_eq!(selection.hit_test(point(0, 0)), Hit::Draw);
+        assert_eq!(selection.hit_test(point(17, 40)), Hit::Left);
+    }
+
+    #[test]
+    fn every_edge_and_corner_resizes_the_expected_sides() {
+        for (start, expected) in [
+            ((20, 20), (25, 25, 70, 60)),
+            ((45, 20), (20, 25, 70, 60)),
+            ((70, 20), (20, 25, 75, 60)),
+            ((70, 40), (20, 20, 75, 60)),
+            ((70, 60), (20, 20, 75, 65)),
+            ((45, 60), (20, 20, 70, 65)),
+            ((20, 60), (25, 20, 70, 65)),
+            ((20, 40), (25, 20, 70, 60)),
+        ] {
+            let mut selection = ready();
+            selection.begin(point(start.0, start.1));
+            selection.end(point(start.0 + 5, start.1 + 5));
+            assert_eq!(bounds(selection.confirmed_rect()), Some(expected));
+        }
+    }
+
+    #[test]
+    fn moving_preserves_size_and_clamps_to_each_screen_boundary() {
+        let mut selection = ready();
+        selection.begin(point(45, 40));
+        selection.update(point(-100, -100));
+        assert_eq!(bounds(selection.rect()), Some((0, 0, 50, 40)));
+        assert_eq!(selection.cursor_hit(point(0, 0)), Hit::Move);
+        selection.end(point(1000, 1000));
+        assert_eq!(bounds(selection.confirmed_rect()), Some((50, 40, 100, 80)));
+    }
+
+    #[test]
+    fn resizing_clamps_at_screen_edges_and_never_inverts_the_rectangle() {
+        let mut selection = ready();
+        selection.begin(point(20, 20));
+        selection.update(point(1000, 1000));
+        assert_eq!(bounds(selection.rect()), Some((67, 57, 70, 60)));
+        selection.end(point(-100, -100));
+        assert_eq!(bounds(selection.confirmed_rect()), Some((0, 0, 70, 60)));
+        selection.begin(point(70, 60));
+        selection.end(point(1000, 1000));
+        assert_eq!(bounds(selection.confirmed_rect()), Some((0, 0, 100, 80)));
+    }
+
+    #[test]
+    fn grabbing_near_an_edge_does_not_make_it_jump() {
+        let mut selection = ready();
+        selection.begin(point(17, 40));
+        selection.end(point(17, 40));
+        assert_eq!(bounds(selection.confirmed_rect()), Some((20, 20, 70, 60)));
+    }
+
+    #[test]
+    fn clicking_outside_starts_a_new_selection_and_tiny_drags_allow_retry() {
+        let mut selection = ready();
+        selection.begin(point(90, 70));
+        selection.end(point(92, 72));
+        assert!(selection.confirmed_rect().is_none());
+        selection.begin(point(0, 0));
+        selection.end(point(10, 10));
+        assert_eq!(bounds(selection.confirmed_rect()), Some((0, 0, 10, 10)));
+    }
+
+    #[test]
+    fn both_sides_of_a_minimum_size_selection_remain_reachable() {
+        let mut selection = Selection::new(100, 80);
+        selection.begin(point(20, 20));
+        selection.end(point(23, 23));
+        assert_eq!(selection.hit_test(point(20, 20)), Hit::TopLeft);
+        assert_eq!(selection.hit_test(point(23, 23)), Hit::BottomRight);
+    }
+
+    fn window() -> RECT {
+        RECT {
+            left: 10,
+            top: 10,
+            right: 90,
+            bottom: 70,
+        }
+    }
+
+    #[test]
+    fn window_preview_follows_hover_without_becoming_an_editable_selection() {
+        let mut selection = Selection::new(100, 80);
+        assert!(selection.preview_window(Some(window())));
+        assert!(!selection.preview_window(Some(window())));
+        assert_eq!(bounds(selection.rect()), Some((10, 10, 90, 70)));
+        assert!(selection.confirmed_rect().is_none());
+        assert!(!selection.show_handles());
+        assert_eq!(selection.hit_test(point(40, 40)), Hit::Draw);
+        assert!(selection.preview_window(None));
+        assert!(selection.rect().is_none());
+    }
+
+    #[test]
+    fn clicking_a_window_with_small_hand_jitter_locks_it_until_edited() {
+        let mut selection = Selection::new(100, 80);
+        selection.preview_window(Some(window()));
+        selection.begin_with_window(point(40, 40), Some(window()), point(4, 4));
+        assert!(selection.is_dragging());
+        assert!(selection.confirmed_rect().is_none());
+        selection.update(point(42, 39));
+        selection.end(point(43, 41));
+        assert_eq!(bounds(selection.confirmed_rect()), Some((10, 10, 90, 70)));
+        assert!(selection.show_handles());
+        assert!(!selection.preview_window(None));
+        assert!(!selection.is_dragging());
+        // A different hovered window cannot steal an interior move or edge edit.
+        let other = RECT {
+            left: 0,
+            top: 0,
+            right: 30,
+            bottom: 30,
+        };
+        selection.begin_with_window(point(40, 40), Some(other), point(4, 4));
+        selection.end(point(45, 45));
+        assert_eq!(bounds(selection.confirmed_rect()), Some((15, 15, 95, 75)));
+        selection.begin_with_window(point(15, 40), Some(other), point(4, 4));
+        selection.end(point(20, 40));
+        assert_eq!(bounds(selection.confirmed_rect()), Some((20, 15, 95, 75)));
+    }
+
+    #[test]
+    fn dragging_from_a_window_freely_selects_instead_of_snapping() {
+        for (start, end) in [
+            (point(20, 20), point(80, 60)),
+            (point(80, 60), point(20, 20)),
+        ] {
+            let mut selection = Selection::new(100, 80);
+            selection.begin_with_window(start, Some(window()), point(4, 4));
+            // Covers a rapid gesture with no intermediate mouse-move event.
+            selection.end(end);
+            assert_eq!(bounds(selection.confirmed_rect()), Some((20, 20, 80, 60)));
+        }
+    }
+
+    #[test]
+    fn crossing_drag_threshold_then_returning_never_selects_the_whole_window() {
+        let mut selection = Selection::new(100, 80);
+        selection.begin_with_window(point(40, 40), Some(window()), point(4, 4));
+        selection.update(point(60, 60));
+        selection.end(point(43, 43));
+        assert_eq!(bounds(selection.confirmed_rect()), Some((40, 40, 43, 43)));
+    }
+
+    #[test]
+    fn clicking_outside_can_select_a_new_window_and_desktop_click_allows_retry() {
+        let mut selection = ready();
+        selection.begin_with_window(point(90, 70), Some(window()), point(4, 4));
+        selection.end(point(90, 70));
+        assert_eq!(bounds(selection.confirmed_rect()), Some((10, 10, 90, 70)));
+        selection.begin_with_window(point(0, 0), None, point(4, 4));
+        selection.end(point(0, 0));
+        assert!(selection.rect().is_none());
+        assert!(selection.preview_window(Some(window())));
+        selection.begin_with_window(point(0, 0), None, point(4, 4));
+        selection.end(point(30, 30));
+        assert_eq!(bounds(selection.confirmed_rect()), Some((0, 0, 30, 30)));
+    }
+}

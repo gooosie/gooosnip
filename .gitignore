@@ -1,0 +1,9 @@
+# Build and packaging outputs
+/target/
+/dist/
+
+# Debug symbols & OS/editor noise
+*.pdb
+Thumbs.db
+Desktop.ini
+.DS_Store
