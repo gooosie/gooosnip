@@ -1,6 +1,6 @@
 //! Picking and reversible object transforms; document coordinates are physical pixels.
 use super::*;
-use crate::selection::Hit;
+use crate::selection::{hit_radius, Hit};
 use windows::Win32::{Foundation::SIZE, Graphics::Gdi::*};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -244,11 +244,21 @@ impl Document {
         self.selected = None;
     }
 
-    pub(crate) fn pick(&self, point: POINT) -> Option<ObjectHit> {
+    #[cfg(test)]
+    fn pick(&self, point: POINT) -> Option<ObjectHit> {
+        self.pick_with_dpi(point, |_| 96)
+    }
+
+    pub(crate) fn pick_with_dpi(
+        &self,
+        point: POINT,
+        dpi_at: impl Fn(POINT) -> i32,
+    ) -> Option<ObjectHit> {
         if let Some(index) = self.selected {
-            let radius = 6 * self.marks[index].style().dpi.max(96) / 96;
             if let Some((_, handle)) = self.marks[index].handles().into_iter().find(|(p, _)| {
-                p.x.abs_diff(point.x) <= radius as u32 && p.y.abs_diff(point.y) <= radius as u32
+                // Handle size follows its monitor; the mark's DPI only controls its ink.
+                let radius = hit_radius(dpi_at(*p)) as u32;
+                p.x.abs_diff(point.x) <= radius && p.y.abs_diff(point.y) <= radius
             }) {
                 return Some(ObjectHit {
                     index,
@@ -622,6 +632,59 @@ mod tests {
             "empty rectangle interiors must not hide visible text"
         );
         assert!(doc.pick(p(350, 250)).is_none());
+    }
+
+    #[test]
+    fn handle_hits_follow_the_monitor_after_moving_in_both_dpi_directions() {
+        let dpi_at = |point: POINT| if point.x < 200 { 96 } else { 192 };
+        let mut doc = rectangle();
+        assert!(doc.nudge_selected(200, 0, clip()));
+        let click = p(233, 40); // 7px from the enlarged handle at (240, 40).
+        let hit = doc.pick_with_dpi(click, dpi_at).unwrap();
+        assert_eq!(hit.handle, Some(Handle::TopLeft));
+        assert_eq!(doc.marks[0].style().dpi, 96);
+        doc.begin_transform(hit, click);
+        doc.end_transform(p(238, 45), clip());
+        assert_eq!(
+            doc.selected_bounds().unwrap(),
+            RECT {
+                left: 245,
+                top: 45,
+                right: 340,
+                bottom: 100
+            }
+        );
+
+        let mut doc = Document {
+            tool: Some(Tool::Rectangle),
+            ..Default::default()
+        };
+        doc.begin(p(240, 40), clip(), 192);
+        doc.end(p(340, 100), clip());
+        assert!(doc.nudge_selected(-200, 0, clip()));
+        assert_eq!(doc.marks[0].style().dpi, 192);
+        assert_eq!(doc.pick_with_dpi(p(33, 40), dpi_at).unwrap().handle, None);
+        assert_eq!(
+            doc.pick_with_dpi(p(34, 40), dpi_at).unwrap().handle,
+            Some(Handle::TopLeft)
+        );
+    }
+
+    #[test]
+    fn handle_hits_use_the_center_dpi_when_the_object_spans_a_monitor_seam() {
+        let mut doc = Document {
+            tool: Some(Tool::Rectangle),
+            ..Default::default()
+        };
+        doc.begin(p(100, 40), clip(), 96);
+        doc.end(p(201, 140), clip());
+        let dpi_at = |point: POINT| if point.x < 200 { 96 } else { 192 };
+        let click = p(194, 140); // Pointer is on the other monitor from the handle.
+        assert_eq!(dpi_at(click), 96);
+        assert_eq!(
+            doc.pick_with_dpi(click, dpi_at).unwrap().handle,
+            Some(Handle::BottomRight)
+        );
     }
 
     #[test]

@@ -12,7 +12,7 @@ use windows::{
         System::{LibraryLoader::GetModuleHandleW, Threading::GetCurrentThreadId},
         UI::{
             Controls::{EM_LIMITTEXT, EM_LINESCROLL, EM_SCROLLCARET, EM_SETMARGINS, EM_UNDO},
-            HiDpi::GetDpiForSystem,
+            HiDpi::{GetDpiForMonitor, GetDpiForSystem, MDT_EFFECTIVE_DPI},
             Input::Ime::{ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, GCS_COMPSTR},
             Input::KeyboardAndMouse::{
                 GetCapture, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_BACK, VK_CONTROL,
@@ -56,7 +56,7 @@ struct State {
     cursors: PointerCursors,
     dimmed: Bitmap,
     buffer: Bitmap,
-    tooltip_font: TooltipFont,
+    tooltip_fonts: RefCell<Vec<TooltipFont>>,
     selection: Cell<Selection>,
     window_targets: WindowTargets,
     drag_threshold: POINT,
@@ -76,6 +76,24 @@ struct State {
     clipboard_owner: HWND,
     ocr: RefCell<Option<ocr::Session>>,
     buffer_bits: std::ptr::NonNull<u8>,
+}
+
+impl State {
+    fn with_tooltip_font<T>(
+        &self,
+        dpi: i32,
+        draw: impl FnOnce(&TooltipFont) -> Result<T>,
+    ) -> Result<T> {
+        let dpi = dpi.clamp(96, 768);
+        let mut fonts = self.tooltip_fonts.borrow_mut();
+        let index = if let Some(index) = fonts.iter().position(|font| font.dpi == dpi) {
+            index
+        } else {
+            fonts.push(TooltipFont::for_dpi(dpi as u32)?);
+            fonts.len() - 1
+        };
+        draw(&fonts[index])
+    }
 }
 
 struct AnnotationSurface {
@@ -134,7 +152,7 @@ pub(crate) fn select_region_with_ocr(
         cursors: PointerCursors::load(class.cursor.0)?,
         dimmed,
         buffer,
-        tooltip_font: TooltipFont::new()?,
+        tooltip_fonts: RefCell::new(Vec::new()),
         selection: Cell::new(selection),
         window_targets,
         drag_threshold: unsafe {
@@ -381,7 +399,10 @@ unsafe fn handle_message(
             }
             if let Some(rect) = state.selection.get().confirmed_rect() {
                 let tool = state.annotations.borrow().tool;
-                let hit = state.annotations.borrow().pick(point);
+                let hit = state
+                    .annotations
+                    .borrow()
+                    .pick_with_dpi(point, |center| monitor_dpi_at(&state.screen, center));
                 if message == WM_LBUTTONDBLCLK {
                     if let Some(hit) = hit {
                         if state.annotations.borrow().text(hit.index).is_some() {
@@ -406,7 +427,7 @@ unsafe fn handle_message(
                             state.annotations.borrow_mut().begin(
                                 point,
                                 rect,
-                                state.tooltip_font.dpi,
+                                monitor_dpi_at(&state.screen, point),
                             );
                             SetCapture(hwnd);
                         }
@@ -416,19 +437,22 @@ unsafe fn handle_message(
                 }
             }
             let mut selection = state.selection.get();
-            if message == WM_LBUTTONDBLCLK && selection.hit_test(point) == Hit::Move {
+            let dpi_at = |center| monitor_dpi_at(&state.screen, center);
+            let hit = selection.hit_test_with_dpi(point, dpi_at);
+            if message == WM_LBUTTONDBLCLK && hit == Hit::Move {
                 if let Some(rect) = selection.confirmed_rect() {
                     finish(hwnd, state, Some(rect));
                     return Ok(LRESULT(0));
                 }
             }
-            if selection.hit_test(point) == Hit::Draw {
+            if hit == Hit::Draw {
                 state.annotations.borrow_mut().clear();
             }
-            selection.begin_with_window(
+            selection.begin_with_window_and_dpi(
                 point,
                 state.window_targets.at(point),
                 state.drag_threshold,
+                dpi_at,
             );
             state.selection.set(selection);
             update_cursor(state, point)?;
@@ -779,7 +803,7 @@ unsafe fn update_cursor(state: &State, point: POINT) -> Result<()> {
         return Ok(());
     }
     if let Some(tool) = doc.tool {
-        let hit = doc.pick(point);
+        let hit = doc.pick_with_dpi(point, |center| monitor_dpi_at(&state.screen, center));
         let inside = state
             .selection
             .get()
@@ -797,9 +821,12 @@ unsafe fn update_cursor(state: &State, point: POINT) -> Result<()> {
         return Ok(());
     }
     SetCursor(
-        state
-            .cursors
-            .for_hit(state.selection.get().cursor_hit(point)),
+        state.cursors.for_hit(
+            state
+                .selection
+                .get()
+                .cursor_hit_with_dpi(point, |center| monitor_dpi_at(&state.screen, center)),
+        ),
     );
     Ok(())
 }
@@ -810,7 +837,7 @@ fn toolbar_layout(state: &State) -> Result<Option<Toolbar>> {
         .get()
         .confirmed_rect()
         .map(|selection| {
-            let monitor = monitor_bounds(
+            let monitor = monitor_at(
                 &state.screen,
                 POINT {
                     x: selection.right - 1,
@@ -820,8 +847,8 @@ fn toolbar_layout(state: &State) -> Result<Option<Toolbar>> {
             let ocr_active = state.ocr.borrow().is_some();
             Ok(Toolbar::with_config(
                 selection,
-                monitor,
-                state.tooltip_font.dpi,
+                monitor.bounds,
+                monitor.dpi,
                 ToolbarConfig {
                     annotation_options: !ocr_active && state.annotations.borrow().tool.is_some(),
                     ocr_available: state.ocr_client.is_available(),
@@ -1003,7 +1030,7 @@ fn draw_object_selection(dc: HDC, state: &State, clip: RECT) -> Result<()> {
             theme::draw_handle_sized(
                 dc,
                 point,
-                state.tooltip_font.dpi,
+                monitor_dpi_at(&state.screen, point),
                 0.85,
                 state.screen.width,
                 state.screen.height,
@@ -1037,7 +1064,7 @@ fn begin_text(
             point,
             String::new(),
             Style {
-                dpi: state.tooltip_font.dpi,
+                dpi: monitor_dpi_at(&state.screen, point),
                 ..state.annotations.borrow().style
             },
         )
@@ -1426,7 +1453,14 @@ fn paint_frame(paint: &Paint, state: &State) -> Result<()> {
                 }
                 // DC_BRUSH is a stock object, never owned or deleted by us.
                 let brush = HBRUSH(GetStockObject(DC_BRUSH).0);
-                let border_width = (2 * state.tooltip_font.dpi / 96).max(2);
+                let selection_dpi = monitor_dpi_at(
+                    &state.screen,
+                    POINT {
+                        x: rect.left + (rect.right - rect.left) / 2,
+                        y: rect.top + (rect.bottom - rect.top) / 2,
+                    },
+                );
+                let border_width = (2 * selection_dpi / 96).max(2);
                 SetDCBrushColor(buffer.dc(), theme::palette().accent.colorref());
                 for inset in 0..border_width {
                     let border = RECT {
@@ -1448,7 +1482,7 @@ fn paint_frame(paint: &Paint, state: &State) -> Result<()> {
                         theme::draw_handle(
                             buffer.dc(),
                             point,
-                            state.tooltip_font.dpi,
+                            monitor_dpi_at(&state.screen, point),
                             width,
                             height,
                         )?;
@@ -1457,24 +1491,35 @@ fn paint_frame(paint: &Paint, state: &State) -> Result<()> {
                 let toolbar = toolbar_layout(state)?;
                 let mut toolbar_area = None;
                 if let Some(toolbar) = &toolbar {
-                    let occupied = draw_toolbar_state_with_ocr(
-                        buffer.dc(),
-                        toolbar,
-                        &state.tooltip_font,
-                        state.hovered_button.get(),
-                        state.pressed_button.get(),
-                        &state.annotations.borrow(),
-                        state.ocr.borrow().as_ref(),
-                    )?;
+                    let occupied = state.with_tooltip_font(toolbar.dpi, |font| {
+                        draw_toolbar_state_with_ocr(
+                            buffer.dc(),
+                            toolbar,
+                            font,
+                            state.hovered_button.get(),
+                            state.pressed_button.get(),
+                            &state.annotations.borrow(),
+                            state.ocr.borrow().as_ref(),
+                        )
+                    })?;
                     toolbar_area = Some(occupied);
                 }
-                draw_dimensions(
-                    buffer.dc(),
-                    rect,
+                let hud_monitor = monitor_at(
                     &state.screen,
-                    &state.tooltip_font,
-                    toolbar_area,
+                    POINT {
+                        x: rect.left,
+                        y: rect.top,
+                    },
                 )?;
+                state.with_tooltip_font(hud_monitor.dpi, |font| {
+                    draw_dimensions_in_bounds(
+                        buffer.dc(),
+                        rect,
+                        hud_monitor.bounds,
+                        font,
+                        toolbar_area,
+                    )
+                })?;
             }
         }
         // Only this final blit touches the window DC; erase is suppressed.
@@ -1496,10 +1541,29 @@ fn paint_frame(paint: &Paint, state: &State) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 fn draw_dimensions(
     dc: HDC,
     selection: RECT,
     screen: &CapturedScreen,
+    font: &TooltipFont,
+    avoid: Option<RECT>,
+) -> Result<()> {
+    let bounds = monitor_at(
+        screen,
+        POINT {
+            x: selection.left,
+            y: selection.top,
+        },
+    )?
+    .bounds;
+    draw_dimensions_in_bounds(dc, selection, bounds, font, avoid)
+}
+
+fn draw_dimensions_in_bounds(
+    dc: HDC,
+    selection: RECT,
+    bounds: RECT,
     font: &TooltipFont,
     avoid: Option<RECT>,
 ) -> Result<()> {
@@ -1528,13 +1592,6 @@ fn draw_dimensions(
         GetTextExtentPoint32W(dc, &unit, &mut unit_extent).ok()?;
     }
 
-    let bounds = monitor_bounds(
-        screen,
-        POINT {
-            x: selection.left,
-            y: selection.top,
-        },
-    )?;
     let padding_x = font.scaled(9);
     let padding_y = font.scaled(4);
     let gap = font.scaled(8);
@@ -1625,7 +1682,40 @@ fn draw_dimensions(
     Ok(())
 }
 
-fn monitor_bounds(screen: &CapturedScreen, point: POINT) -> Result<RECT> {
+#[derive(Clone, Copy)]
+struct MonitorContext {
+    bounds: RECT,
+    dpi: i32,
+}
+
+fn monitor_dpi(monitor: HMONITOR) -> i32 {
+    let mut dpi_x = 0u32;
+    let mut dpi_y = 0u32;
+    let raw = if unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) }
+        .is_ok()
+        && dpi_x >= 96
+    {
+        dpi_x
+    } else {
+        unsafe { GetDpiForSystem() }
+    };
+    raw.clamp(96, 768) as i32
+}
+
+fn monitor_dpi_at(screen: &CapturedScreen, point: POINT) -> i32 {
+    let monitor = unsafe {
+        MonitorFromPoint(
+            POINT {
+                x: screen.x + point.x,
+                y: screen.y + point.y,
+            },
+            MONITOR_DEFAULTTONEAREST,
+        )
+    };
+    monitor_dpi(monitor)
+}
+
+fn monitor_at(screen: &CapturedScreen, point: POINT) -> Result<MonitorContext> {
     let monitor = unsafe {
         MonitorFromPoint(
             POINT {
@@ -1648,18 +1738,20 @@ fn monitor_bounds(screen: &CapturedScreen, point: POINT) -> Result<RECT> {
         right: (info.rcMonitor.right - screen.x).min(screen.width),
         bottom: (info.rcMonitor.bottom - screen.y).min(screen.height),
     };
-    Ok(
-        if bounds.right > bounds.left && bounds.bottom > bounds.top {
-            bounds
-        } else {
-            RECT {
-                left: 0,
-                top: 0,
-                right: screen.width,
-                bottom: screen.height,
-            }
-        },
-    )
+    let bounds = if bounds.right > bounds.left && bounds.bottom > bounds.top {
+        bounds
+    } else {
+        RECT {
+            left: 0,
+            top: 0,
+            right: screen.width,
+            bottom: screen.height,
+        }
+    };
+    Ok(MonitorContext {
+        bounds,
+        dpi: monitor_dpi(monitor),
+    })
 }
 
 #[cfg(test)]
@@ -2282,10 +2374,6 @@ struct TooltipFont {
 }
 
 impl TooltipFont {
-    fn new() -> Result<Self> {
-        Self::for_dpi(unsafe { GetDpiForSystem() })
-    }
-
     fn for_dpi(dpi: u32) -> Result<Self> {
         Self::with_size(dpi, 13)
     }
@@ -2561,7 +2649,6 @@ mod tests {
             SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
         });
         let previous = unsafe { GetForegroundWindow() };
-        let dpi = unsafe { GetDpiForSystem() } as i32;
         let (bitmap, bits) = Bitmap::new(800, 600)?;
         let mut source_pixels = vec![255; 800 * 600 * 4];
         for y in 260..400usize {
@@ -2585,6 +2672,7 @@ mod tests {
             bitmap,
             pixels: source_pixels,
         };
+        let dpi = monitor_dpi_at(&screen, POINT { x: 699, y: 449 });
         let worker = thread::spawn(move || -> Result<()> {
             let _dpi = DpiGuard(unsafe {
                 SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)

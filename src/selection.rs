@@ -4,6 +4,10 @@ use windows::Win32::Foundation::{POINT, RECT};
 const MIN_SIZE: i32 = 3;
 const HIT_RADIUS: i32 = 6;
 
+pub(crate) fn hit_radius(dpi: i32) -> i32 {
+    (HIT_RADIUS * dpi.clamp(96, 768) / 96).max(HIT_RADIUS)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Hit {
     Draw,
@@ -74,19 +78,63 @@ impl Selection {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn cursor_hit(&self, point: POINT) -> Hit {
-        self.drag
-            .map_or_else(|| self.hit_test(point), |drag| drag.hit)
+        self.cursor_hit_with_dpi(point, |_| 96)
     }
 
+    pub(crate) fn cursor_hit_with_dpi(&self, point: POINT, dpi_at: impl Fn(POINT) -> i32) -> Hit {
+        self.drag
+            .map_or_else(|| self.hit_test_with_dpi(point, dpi_at), |drag| drag.hit)
+    }
+
+    #[cfg(test)]
     pub(crate) fn hit_test(&self, point: POINT) -> Hit {
+        self.hit_test_with_dpi(point, |_| 96)
+    }
+
+    pub(crate) fn hit_test_with_dpi(&self, point: POINT, dpi_at: impl Fn(POINT) -> i32) -> Hit {
         let Some(rect) = self.rect else {
             return Hit::Draw;
         };
-        if point.x < rect.left.saturating_sub(HIT_RADIUS)
-            || point.x > rect.right.saturating_add(HIT_RADIUS)
-            || point.y < rect.top.saturating_sub(HIT_RADIUS)
-            || point.y > rect.bottom.saturating_add(HIT_RADIUS)
+        // Match the DPI used to paint each handle, even across a monitor seam.
+        // Prefer the nearest handle when small selections have overlapping hitboxes.
+        if let Some((_, hit)) = handle_points(rect)
+            .into_iter()
+            .zip([
+                Hit::TopLeft,
+                Hit::Top,
+                Hit::TopRight,
+                Hit::Right,
+                Hit::BottomRight,
+                Hit::Bottom,
+                Hit::BottomLeft,
+                Hit::Left,
+            ])
+            .filter(|(center, _)| {
+                let radius = hit_radius(dpi_at(*center)) as u32;
+                center.x.abs_diff(point.x) <= radius && center.y.abs_diff(point.y) <= radius
+            })
+            .min_by_key(|(center, _)| {
+                let dx = u64::from(center.x.abs_diff(point.x));
+                let dy = u64::from(center.y.abs_diff(point.y));
+                dx * dx + dy * dy
+            })
+        {
+            return hit;
+        }
+        // Continuous edge targets use the DPI at the edge, not at the pointer.
+        let x = point.x.clamp(rect.left, rect.right);
+        let y = point.y.clamp(rect.top, rect.bottom);
+        let radius_at = |x, y| hit_radius(dpi_at(POINT { x, y })) as u32;
+        let left_radius = radius_at(rect.left, y);
+        let right_radius = radius_at(rect.right, y);
+        let top_radius = radius_at(x, rect.top);
+        let bottom_radius = radius_at(x, rect.bottom);
+        if point.x < rect.left.saturating_sub(left_radius as i32)
+            || point.x > rect.right.saturating_add(right_radius as i32)
+            || point.y < rect.top.saturating_sub(top_radius as i32)
+            || point.y > rect.bottom.saturating_add(bottom_radius as i32)
         {
             return Hit::Draw;
         }
@@ -96,10 +144,10 @@ impl Selection {
         let right_distance = point.x.abs_diff(rect.right);
         let top_distance = point.y.abs_diff(rect.top);
         let bottom_distance = point.y.abs_diff(rect.bottom);
-        let left = left_distance <= HIT_RADIUS as u32 && left_distance <= right_distance;
-        let right = right_distance <= HIT_RADIUS as u32 && right_distance < left_distance;
-        let top = top_distance <= HIT_RADIUS as u32 && top_distance <= bottom_distance;
-        let bottom = bottom_distance <= HIT_RADIUS as u32 && bottom_distance < top_distance;
+        let left = left_distance <= left_radius && left_distance <= right_distance;
+        let right = right_distance <= right_radius && right_distance < left_distance;
+        let top = top_distance <= top_radius && top_distance <= bottom_distance;
+        let bottom = bottom_distance <= bottom_radius && bottom_distance < top_distance;
         match (left, right, top, bottom) {
             (true, _, true, _) => Hit::TopLeft,
             (_, true, true, _) => Hit::TopRight,
@@ -114,10 +162,14 @@ impl Selection {
     }
 
     pub(crate) fn begin(&mut self, point: POINT) {
+        self.begin_with_dpi(point, |_| 96);
+    }
+
+    fn begin_with_dpi(&mut self, point: POINT, dpi_at: impl Fn(POINT) -> i32) {
         self.preview = None;
         self.window_press = None;
         let point = self.clamp_point(point);
-        let hit = self.hit_test(point);
+        let hit = self.hit_test_with_dpi(point, dpi_at);
         let original = if hit == Hit::Draw {
             let rect = RECT {
                 left: point.x,
@@ -149,14 +201,25 @@ impl Selection {
         changed
     }
 
+    #[cfg(test)]
     pub(crate) fn begin_with_window(
         &mut self,
         point: POINT,
         candidate: Option<RECT>,
         threshold: POINT,
     ) {
-        if self.hit_test(point) != Hit::Draw {
-            self.begin(point);
+        self.begin_with_window_and_dpi(point, candidate, threshold, |_| 96);
+    }
+
+    pub(crate) fn begin_with_window_and_dpi(
+        &mut self,
+        point: POINT,
+        candidate: Option<RECT>,
+        threshold: POINT,
+        dpi_at: impl Fn(POINT) -> i32,
+    ) {
+        if self.hit_test_with_dpi(point, &dpi_at) != Hit::Draw {
+            self.begin_with_dpi(point, dpi_at);
             return;
         }
         self.rect = None;
@@ -530,5 +593,83 @@ mod tests {
         selection.begin_with_window(point(0, 0), None, point(4, 4));
         selection.end(point(30, 30));
         assert_eq!(bounds(selection.confirmed_rect()), Some((0, 0, 30, 30)));
+    }
+
+    #[test]
+    fn hit_radius_scales_with_monitor_dpi() {
+        let mut selection = Selection::new(200, 200);
+        selection.begin(point(50, 50));
+        selection.end(point(150, 150));
+
+        // 10px away from the left edge (x = 40): outside 96 DPI radius (6px), inside 192 DPI radius (12px).
+        assert_eq!(
+            selection.hit_test_with_dpi(point(40, 100), |_| 96),
+            Hit::Draw
+        );
+        assert_eq!(
+            selection.hit_test_with_dpi(point(40, 100), |_| 192),
+            Hit::Left
+        );
+        assert_eq!(
+            selection.cursor_hit_with_dpi(point(40, 100), |_| 192),
+            Hit::Left
+        );
+    }
+
+    #[test]
+    fn mixed_dpi_seam_clicks_resize_handles_and_edges_instead_of_reselecting() {
+        let dpi_at = |p: POINT| if p.x < 300 { 96 } else { 192 };
+        let mut original = Selection::new(800, 600);
+        original.begin(point(301, 100));
+        original.end(point(600, 500));
+
+        for (click, hit, expected) in [
+            (point(294, 100), Hit::TopLeft, (306, 105, 600, 500)),
+            (point(294, 300), Hit::Left, (306, 100, 600, 500)),
+            (point(294, 200), Hit::Left, (306, 100, 600, 500)),
+        ] {
+            let mut selection = original;
+            assert_eq!(dpi_at(click), 96);
+            assert_eq!(selection.hit_test_with_dpi(click, dpi_at), hit);
+            assert_eq!(selection.cursor_hit_with_dpi(click, dpi_at), hit);
+            selection.begin_with_window_and_dpi(click, Some(window()), point(4, 4), dpi_at);
+            assert_eq!(selection.cursor_hit_with_dpi(point(0, 0), dpi_at), hit);
+            selection.end(point(click.x + 5, click.y + 5));
+            assert_eq!(bounds(selection.confirmed_rect()), Some(expected));
+        }
+        assert_eq!(
+            original.hit_test_with_dpi(point(288, 300), dpi_at),
+            Hit::Draw
+        );
+    }
+
+    #[test]
+    fn midpoint_handle_keeps_its_dpi_across_a_seam_inside_the_selection() {
+        // The pointer is inside the selection on the 96 DPI side of a 192 DPI handle.
+        for horizontal in [false, true] {
+            let dpi_at = |p: POINT| {
+                if (if horizontal { p.y } else { p.x }) < 300 {
+                    96
+                } else {
+                    192
+                }
+            };
+            let (start, end, click, expected) = if horizontal {
+                (point(200, 200), point(400, 402), point(207, 294), Hit::Left)
+            } else {
+                (point(200, 200), point(402, 400), point(294, 207), Hit::Top)
+            };
+            let mut selection = Selection::new(800, 600);
+            selection.begin(start);
+            selection.end(end);
+            assert_eq!(dpi_at(click), 96);
+            assert_eq!(selection.hit_test_with_dpi(click, dpi_at), expected);
+            selection.begin_with_window_and_dpi(click, None, point(4, 4), dpi_at);
+            selection.end(click);
+            assert_eq!(
+                bounds(selection.confirmed_rect()),
+                Some((start.x, start.y, end.x, end.y))
+            );
+        }
     }
 }

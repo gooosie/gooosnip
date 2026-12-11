@@ -66,6 +66,7 @@ pub(crate) struct ToolbarConfig {
 pub(crate) struct Toolbar {
     pub(crate) bounds: RECT,
     pub(crate) monitor: RECT,
+    pub(crate) dpi: i32,
     pub(crate) buttons: Vec<(Action, RECT)>,
     pub(crate) dividers: Vec<RECT>,
     pub(crate) ocr_status_rect: Option<RECT>,
@@ -105,6 +106,7 @@ impl Toolbar {
         dpi: i32,
         config: ToolbarConfig,
     ) -> Self {
+        let dpi = dpi.clamp(96, 768);
         let scaled = |value: i32| (value * dpi / 96).max(1);
         let padding = scaled(4).min((monitor.right - monitor.left).max(1) / 4);
         let gap = scaled(8);
@@ -347,6 +349,7 @@ impl Toolbar {
         Self {
             bounds,
             monitor,
+            dpi,
             buttons,
             dividers,
             ocr_status_rect,
@@ -590,5 +593,36 @@ mod tests {
             .unwrap()
             .1;
         assert!(clear_rect.right < copy_rect.left);
+    }
+
+    #[test]
+    fn toolbar_records_clamped_dpi_and_scales_proportionally_for_each_monitor() {
+        let monitor = RECT {
+            left: 0,
+            top: 0,
+            right: 2560,
+            bottom: 1440,
+        };
+        let selection = RECT {
+            left: 300,
+            top: 200,
+            right: 900,
+            bottom: 600,
+        };
+        let secondary_96 = Toolbar::new(selection, monitor, 96);
+        let primary_192 = Toolbar::new(selection, monitor, 192);
+        let clamped_low = Toolbar::new(selection, monitor, 48);
+
+        assert_eq!(secondary_96.dpi, 96);
+        assert_eq!(primary_192.dpi, 192);
+        assert_eq!(clamped_low.dpi, 96);
+        assert_eq!(
+            (primary_192.bounds.right - primary_192.bounds.left),
+            (secondary_96.bounds.right - secondary_96.bounds.left) * 2
+        );
+        assert_eq!(
+            (primary_192.bounds.bottom - primary_192.bounds.top),
+            (secondary_96.bounds.bottom - secondary_96.bounds.top) * 2
+        );
     }
 }
