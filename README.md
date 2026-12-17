@@ -52,12 +52,16 @@ Launch `gooosnip.exe` and it will sit in the Windows system tray. Right-click th
 
 ---
 
-## Portable OCR Plugin
+## Choose a Portable Edition
 
-The portable release ships with an offline high-accuracy OCR plugin in `plugins/ocr-rapidocr-v6-small/`.
+Both editions use the same `gooosnip.exe` and support capture, annotations, redaction, and pinning.
 
-- **Remove it anytime**: Deleting the plugin folder makes `gooosnip` fall back to built-in Windows OCR automatically (if available).
-- **No extra installs**: Does not require Python, .NET, or external runtimes.
+| Edition | Archive | Text recognition |
+| --- | --- | --- |
+| **Full (recommended)** | `gooosnip-v<version>-windows-x64.zip` | Includes the offline RapidOCR plugin |
+| **Lite** | `gooosnip-v<version>-windows-x64-lite.zip` | Uses Windows OCR when the required language pack is available |
+
+To add RapidOCR to Lite, copy the `plugins/` folder from Full next to `gooosnip.exe` and restart the app.
 
 ---
 
@@ -73,7 +77,7 @@ Requires Windows 10/11 (x64), [Rust](https://www.rust-lang.org/), and Visual Stu
 cargo test --workspace --locked
 cargo build --locked --release
 
-# Create portable ZIP and SHA256 checksum in dist/
+# Create Full and Lite ZIPs and a .sha256 checksum for each in dist/
 .\scripts\package.ps1
 ```
 

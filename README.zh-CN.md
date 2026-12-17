@@ -52,12 +52,16 @@
 
 ---
 
-## 便携版 OCR 插件说明
+## 选择便携版
 
-便携压缩包内置离线高精度 OCR 插件，位于 `plugins/ocr-rapidocr-v6-small/` 目录：
+两个版本使用相同的 `gooosnip.exe`，都支持截图、标注、打码和置顶贴图。
 
-- **可自由精简**：删除该插件文件夹后，程序会自动回退到 Windows 系统自带 OCR（如系统已安装对应语言包）。
-- **开箱即用**：无需安装 Python、.NET 或其他第三方运行环境。
+| 版本 | 压缩包 | 文字识别 |
+| --- | --- | --- |
+| **完整版（推荐）** | `gooosnip-v<版本号>-windows-x64.zip` | 内置离线 RapidOCR 插件，解压即用 |
+| **精简版** | `gooosnip-v<版本号>-windows-x64-lite.zip` | 不内置插件，系统有对应语言包时可使用 Windows OCR |
+
+精简版用户可将完整版的 `plugins/` 文件夹复制到 `gooosnip.exe` 旁，重启程序后即可使用 RapidOCR。
 
 ---
 
@@ -73,7 +77,7 @@
 cargo test --workspace --locked
 cargo build --locked --release
 
-# 生成便携 ZIP 与 SHA256 校验文件到 dist/
+# 在 dist/ 中生成完整版、精简版 ZIP 和各自的 .sha256 校验文件
 .\scripts\package.ps1
 ```
 
