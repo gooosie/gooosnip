@@ -291,11 +291,28 @@ pub(crate) fn initialize() -> ThemeMode {
     mode
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_THEME_OVERRIDE: std::cell::Cell<Option<ResolvedTheme>> =
+        const { std::cell::Cell::new(None) };
+}
+
 pub(crate) fn mode() -> ThemeMode {
+    #[cfg(test)]
+    if let Some(theme) = TEST_THEME_OVERRIDE.with(|c| c.get()) {
+        return match theme {
+            ResolvedTheme::Light => ThemeMode::Light,
+            ResolvedTheme::Dark => ThemeMode::Dark,
+        };
+    }
     ThemeMode::from_u8(ACTIVE_MODE.load(Ordering::Relaxed)).unwrap_or(ThemeMode::Auto)
 }
 
 pub(crate) fn resolved() -> ResolvedTheme {
+    #[cfg(test)]
+    if let Some(theme) = TEST_THEME_OVERRIDE.with(|c| c.get()) {
+        return theme;
+    }
     if ACTIVE_RESOLVED.load(Ordering::Relaxed) == ResolvedTheme::Dark as u8 {
         ResolvedTheme::Dark
     } else {
@@ -335,31 +352,21 @@ pub(crate) fn sync_system_theme() -> bool {
 
 #[cfg(test)]
 pub(crate) struct ThemeGuard {
-    prev_mode: u8,
-    prev_resolved: u8,
+    prev: Option<ResolvedTheme>,
 }
 
 #[cfg(test)]
 impl ThemeGuard {
     pub(crate) fn set(theme: ResolvedTheme) -> Self {
-        let mode = match theme {
-            ResolvedTheme::Light => ThemeMode::Light,
-            ResolvedTheme::Dark => ThemeMode::Dark,
-        };
-        let prev_mode = ACTIVE_MODE.swap(mode as u8, Ordering::Relaxed);
-        let prev_resolved = ACTIVE_RESOLVED.swap(theme as u8, Ordering::Relaxed);
-        Self {
-            prev_mode,
-            prev_resolved,
-        }
+        let prev = TEST_THEME_OVERRIDE.with(|c| c.replace(Some(theme)));
+        Self { prev }
     }
 }
 
 #[cfg(test)]
 impl Drop for ThemeGuard {
     fn drop(&mut self) {
-        ACTIVE_MODE.store(self.prev_mode, Ordering::Relaxed);
-        ACTIVE_RESOLVED.store(self.prev_resolved, Ordering::Relaxed);
+        TEST_THEME_OVERRIDE.with(|c| c.set(self.prev));
     }
 }
 

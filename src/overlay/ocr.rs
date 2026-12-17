@@ -25,6 +25,8 @@ pub(super) struct Snapshot {
     rect: Option<RECT>,
     buttons: Vec<(Action, RECT)>,
     marks: bool,
+    particle_time: f32,
+    animating: bool,
     text_copy_disabled: bool,
     status: String,
 }
@@ -37,6 +39,8 @@ pub(super) fn inspect(state: &State, out: &mut Snapshot) {
         .map(|t| t.buttons)
         .unwrap_or_default();
     out.marks = state.annotations.borrow().has_marks();
+    out.particle_time = state.particle_time.get();
+    out.animating = state.animating.get();
     if let Some(s) = state.ocr.borrow().as_ref() {
         out.status = s.status_text();
         out.active = true;
@@ -148,7 +152,17 @@ pub(super) unsafe fn toggle(hwnd: HWND, state: &State) -> Result<()> {
     };
     state.annotations.borrow_mut().deselect();
     state.annotations.borrow_mut().tool = None;
-    let image = state.screen.crop(rect)?;
+    let mut image = state.screen.crop(rect)?;
+    let masks = annotation::Redactions::new_with_backdrop(
+        &state.annotations.borrow(),
+        &image,
+        POINT {
+            x: rect.left,
+            y: rect.top,
+        },
+        Some(screen_backdrop(&state.screen)),
+    );
+    masks.blank_for_ocr(&mut image);
     let mut session = Session {
         rect,
         ticket: None,
@@ -287,6 +301,7 @@ pub(super) unsafe fn key(hwnd: HWND, state: &State, wparam: WPARAM) -> Result<()
             0x41 => Some(Action::Arrow),
             0x50 => Some(Action::Pen),
             0x54 => Some(Action::Text),
+            0x4d => Some(Action::Redact),
             _ => None,
         };
         if let Some(action) = action {
@@ -560,6 +575,10 @@ mod tests {
                 "inline-test"
             }
             fn recognize(&mut self, image: BgraImage<'_>) -> gooosnip_ocr::Result<OcrResult> {
+                assert!(
+                    image.pixels.iter().all(|&v| v == 255),
+                    "OCR received private pixels or particle noise"
+                );
                 if self.0.fetch_add(1, Ordering::SeqCst) > 0 {
                     return Err(OcrError::new("recognize", "test failure"));
                 }
@@ -579,7 +598,13 @@ mod tests {
         })
         .unwrap();
         let (bitmap, bits) = Bitmap::new(800, 600)?;
-        let pixels = vec![255; 800 * 600 * 4];
+        let mut pixels = vec![255; 800 * 600 * 4];
+        for y in 191..207 {
+            for x in 200..370 {
+                let i = (y * 800 + x) * 4;
+                pixels[i..i + 4].copy_from_slice(&[0, 0, 255, 255]);
+            }
+        }
         unsafe {
             std::ptr::copy_nonoverlapping(pixels.as_ptr(), bits.as_ptr(), pixels.len());
         }
@@ -634,8 +659,25 @@ mod tests {
             send(WM_MOUSEMOVE, 700, 450);
             send(WM_LBUTTONUP, 700, 450);
             let rect = snapshot(hwnd).rect;
+            unsafe {
+                SendMessageW(hwnd, WM_KEYDOWN, WPARAM(0x4d), LPARAM(0));
+            }
+            send(WM_LBUTTONDOWN, 190, 187);
+            send(WM_MOUSEMOVE, 380, 211);
+            send(WM_LBUTTONUP, 380, 211);
+            let start = snapshot(hwnd).particle_time;
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            while snapshot(hwnd).particle_time == start {
+                assert!(
+                    std::time::Instant::now() < until,
+                    "particle animation did not start"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+            assert!(snapshot(hwnd).animating);
             action(Action::Ocr);
             let empty = wait_ready(hwnd);
+            assert!(!empty.animating);
             assert!(empty.ready && empty.text.is_empty() && empty.text_copy_disabled);
             assert_eq!(empty.rect, rect);
             action(Action::OcrCopyText);
@@ -659,7 +701,10 @@ mod tests {
         unsafe {
             let _ = SetForegroundWindow(previous);
         }
-        assert!(output?.is_some());
+        let image = output?.unwrap().image;
+        let row = &image.pixels[((199 - 80) * 620 + 120) * 4..][..170 * 4];
+        assert!(row.chunks_exact(4).all(|p| p != [0, 0, 255, 255]));
+        assert!(row.chunks_exact(4).any(|p| p[0] < 200));
         Ok(())
     }
 
@@ -756,11 +801,16 @@ mod tests {
             send(WM_MOUSEMOVE, POINT { x: 550, y: 350 });
             send(WM_LBUTTONUP, POINT { x: 550, y: 350 });
             assert!(snapshot(hwnd).marks);
+            action(Action::Redact);
+            send(WM_LBUTTONDOWN, POINT { x: 116, y: 215 });
+            send(WM_MOUSEMOVE, POINT { x: 496, y: 257 });
+            send(WM_LBUTTONUP, POINT { x: 496, y: 257 });
             action(Action::Ocr);
             let state = wait_ready(hwnd);
             assert!(state.ready && !state.text_copy_disabled);
             assert_eq!(state.rect, rect);
             assert!(state.text.contains("截图文字识别测试"));
+            assert!(!state.text.contains("RapidOCR") && !state.text.contains("2026"));
             assert!(unsafe { IsWindow(hwnd) }.as_bool());
             send(WM_LBUTTONDOWN, state.centers[1]);
             send(WM_MOUSEMOVE, state.centers[3]);

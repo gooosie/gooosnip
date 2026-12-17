@@ -47,7 +47,7 @@ impl Mark {
         }
     }
 
-    fn bounds(&self) -> RECT {
+    pub(super) fn bounds(&self) -> RECT {
         match self {
             Self::Text { point, text, style } => {
                 let size = text_extent(text, *style);
@@ -79,7 +79,22 @@ impl Mark {
         }
     }
 
-    fn handles(&self) -> Vec<(POINT, Handle)> {
+    pub(super) fn visual_bounds(&self) -> RECT {
+        let bounds = self.bounds();
+        if self.is_redaction() {
+            let pad = redaction::pad_for_dpi(self.style().dpi);
+            RECT {
+                left: bounds.left - pad,
+                top: bounds.top - pad,
+                right: bounds.right + 1 + pad,
+                bottom: bounds.bottom + 1 + pad,
+            }
+        } else {
+            bounds
+        }
+    }
+
+    fn handles(&self, r: RECT) -> Vec<(POINT, Handle)> {
         if let Self::Path {
             tool: Tool::Arrow,
             points,
@@ -91,7 +106,6 @@ impl Mark {
                 (*points.last().unwrap(), Handle::End),
             ];
         }
-        let r = self.bounds();
         vec![
             (
                 POINT {
@@ -160,6 +174,13 @@ impl Mark {
                 }
             }
         }
+        if self.is_redaction() {
+            let r = self.visual_bounds();
+            return point.x >= r.left
+                && point.x < r.right
+                && point.y >= r.top
+                && point.y < r.bottom;
+        }
         let bounds = self.bounds();
         let pad = self.style().stroke() / 2.0 + 5.0;
         let inside = point.x as f32 >= bounds.left as f32 - pad
@@ -223,6 +244,17 @@ fn distance(p: POINT, a: POINT, b: POINT) -> f32 {
     (px - dx * t).hypot(py - dy * t)
 }
 
+fn clamp_rect(r: RECT, clip: RECT) -> RECT {
+    let left = r.left.clamp(clip.left, clip.right);
+    let top = r.top.clamp(clip.top, clip.bottom);
+    RECT {
+        left,
+        top,
+        right: r.right.clamp(left, clip.right),
+        bottom: r.bottom.clamp(top, clip.bottom),
+    }
+}
+
 impl Document {
     pub(crate) fn selected(&self) -> Option<usize> {
         self.selected
@@ -230,32 +262,58 @@ impl Document {
     pub(crate) fn is_transforming(&self) -> bool {
         self.transform.is_some()
     }
+    #[cfg(test)]
     pub(crate) fn selected_bounds(&self) -> Option<RECT> {
         self.selected
             .and_then(|i| self.marks.get(i))
             .map(Mark::bounds)
     }
-    pub(crate) fn selected_handles(&self) -> Vec<(POINT, Handle)> {
+    pub(crate) fn selected_frame(&self, clip: RECT) -> Option<RECT> {
         self.selected
             .and_then(|i| self.marks.get(i))
-            .map_or_else(Vec::new, Mark::handles)
+            .map(|mark| {
+                let r = mark.visual_bounds();
+                if mark.is_redaction() {
+                    clamp_rect(r, clip)
+                } else {
+                    r
+                }
+            })
+            .filter(|r| r.left < r.right && r.top < r.bottom)
+    }
+    pub(crate) fn draft_redaction_frame(&self, clip: RECT) -> Option<RECT> {
+        let mark = self.draft.as_ref()?;
+        let Mark::Path {
+            tool: Tool::Redact,
+            points,
+            ..
+        } = mark
+        else {
+            return None;
+        };
+        if points.len() < 2 || points[0] == points[1] {
+            return None;
+        }
+        Some(clamp_rect(mark.visual_bounds(), clip))
+    }
+    pub(crate) fn selected_handles_in(&self, clip: RECT) -> Vec<(POINT, Handle)> {
+        match (self.selected, self.selected_frame(clip)) {
+            (Some(i), Some(frame)) => self.marks[i].handles(frame),
+            _ => Vec::new(),
+        }
     }
     pub(crate) fn deselect(&mut self) {
         self.selected = None;
     }
 
-    #[cfg(test)]
-    fn pick(&self, point: POINT) -> Option<ObjectHit> {
-        self.pick_with_dpi(point, |_| 96)
-    }
-
     pub(crate) fn pick_with_dpi(
         &self,
         point: POINT,
+        clip: RECT,
         dpi_at: impl Fn(POINT) -> i32,
     ) -> Option<ObjectHit> {
         if let Some(index) = self.selected {
-            if let Some((_, handle)) = self.marks[index].handles().into_iter().find(|(p, _)| {
+            if let Some((_, handle)) = self.selected_handles_in(clip).into_iter().find(|(p, _)| {
                 // Handle size follows its monitor; the mark's DPI only controls its ink.
                 let radius = hit_radius(dpi_at(*p)) as u32;
                 p.x.abs_diff(point.x) <= radius && p.y.abs_diff(point.y) <= radius
@@ -266,16 +324,31 @@ impl Document {
                 });
             }
         }
+        if self.tool == Some(Tool::Redact) {
+            // While redacting, allow moving the currently selected mask via its
+            // interior, but let clicks anywhere else (including right beside or
+            // overlapping older masks and existing ink) immediately start a new mask.
+            return self
+                .selected
+                .filter(|&i| self.marks[i].is_redaction() && self.marks[i].contains(point, false))
+                .map(|index| ObjectHit {
+                    index,
+                    handle: None,
+                });
+        }
+        // Masks are always painted last. A click must not edit a hidden text object.
         let visible = self
             .marks
             .iter()
-            .enumerate()
-            .rev()
-            .find_map(|(index, mark)| {
-                mark.contains(point, false).then_some(ObjectHit {
-                    index,
-                    handle: None,
-                })
+            .rposition(|m| m.is_redaction() && m.contains(point, false))
+            .or_else(|| {
+                self.marks
+                    .iter()
+                    .rposition(|m| !m.is_redaction() && m.contains(point, false))
+            })
+            .map(|index| ObjectHit {
+                index,
+                handle: None,
             });
         visible.or_else(|| {
             if self.tool != Some(Tool::Select) {
@@ -294,10 +367,23 @@ impl Document {
         })
     }
 
+    fn sync_style_from(&mut self, index: usize) {
+        let mark = &self.marks[index];
+        if mark.is_redaction() {
+            return;
+        }
+        let style = mark.style();
+        self.style.color = style.color;
+        self.style.weight = style.weight;
+        self.style.font_scale = style.font_scale;
+    }
+
     pub(crate) fn begin_transform(&mut self, hit: ObjectHit, point: POINT) {
         self.selected = Some(hit.index);
-        self.style = self.marks[hit.index].style();
-        self.tool = Some(Tool::Select);
+        self.sync_style_from(hit.index);
+        if self.tool.is_none() {
+            self.tool = Some(Tool::Select);
+        }
         self.transform = Some(Transform {
             index: hit.index,
             handle: hit.handle,
@@ -329,20 +415,42 @@ impl Document {
                     );
                 }
             } else {
+                // A clipped handle starts at the visible edge. Convert its
+                // displacement back to path coordinates, preserving hidden
+                // portions on axes where the user did not move the handle.
+                let pad = mark
+                    .is_redaction()
+                    .then(|| redaction::pad_for_dpi(mark.style().dpi));
+                let leading = |start: i32, end: i32, low: i32, delta: i32| {
+                    if let Some(pad) = pad {
+                        if delta == 0 || (start <= low + pad && delta < 0) {
+                            return start;
+                        }
+                        return (start.max(low + pad) + delta).max(low).min(end - 3);
+                    }
+                    (start + delta).clamp(low, (end - 3).max(low))
+                };
+                let trailing = |start: i32, end: i32, high: i32, delta: i32| {
+                    if let Some(pad) = pad {
+                        if delta == 0 || (end >= high - pad - 1 && delta > 0) {
+                            return end;
+                        }
+                        return (end.min(high - pad - 1) + delta)
+                            .min(high - 1)
+                            .max(start + 3);
+                    }
+                    (end + delta).clamp((start + 3).min(high), high)
+                };
                 let mut resized = bounds;
                 if matches!(handle, Handle::TopLeft | Handle::BottomLeft) {
-                    resized.left =
-                        (bounds.left + dx).clamp(clip.left, (bounds.right - 3).max(clip.left));
+                    resized.left = leading(bounds.left, bounds.right, clip.left, dx);
                 } else {
-                    resized.right =
-                        (bounds.right + dx).clamp((bounds.left + 3).min(clip.right), clip.right);
+                    resized.right = trailing(bounds.left, bounds.right, clip.right, dx);
                 }
                 if matches!(handle, Handle::TopLeft | Handle::TopRight) {
-                    resized.top =
-                        (bounds.top + dy).clamp(clip.top, (bounds.bottom - 3).max(clip.top));
+                    resized.top = leading(bounds.top, bounds.bottom, clip.top, dy);
                 } else {
-                    resized.bottom =
-                        (bounds.bottom + dy).clamp((bounds.top + 3).min(clip.bottom), clip.bottom);
+                    resized.bottom = trailing(bounds.top, bounds.bottom, clip.bottom, dy);
                 }
                 match &mut mark {
                     Mark::Path { points, .. } => {
@@ -429,6 +537,9 @@ impl Document {
     }
 
     pub(crate) fn delete_selected(&mut self) {
+        // Undo must restore the original position. Drop the drag index before
+        // removing a mark, otherwise the next mouse event edits its neighbour.
+        self.cancel_transform();
         if let Some(index) = self.selected.take() {
             let mark = self.marks.remove(index);
             self.history.push(Edit::Removed { index, mark });
@@ -468,6 +579,10 @@ impl Document {
         self.style.color = color.min(COLORS.len() - 1);
         self.restyle_selected(false);
     }
+    pub(crate) fn is_redaction_active(&self) -> bool {
+        self.tool == Some(Tool::Redact)
+            || self.selected.is_some_and(|i| self.marks[i].is_redaction())
+    }
     pub(crate) fn set_weight(&mut self, weight: usize) {
         self.style.weight = weight.min(2);
         self.style.font_scale = 1.0;
@@ -475,6 +590,9 @@ impl Document {
     }
     fn restyle_selected(&mut self, weight: bool) {
         if let Some(index) = self.selected {
+            if self.marks[index].is_redaction() {
+                return;
+            }
             let before = self.marks[index].clone();
             let style = self.marks[index].style_mut();
             if weight {
@@ -498,7 +616,7 @@ impl Document {
     }
     pub(crate) fn begin_text_edit(&mut self, index: usize) {
         self.selected = Some(index);
-        self.style = self.marks[index].style();
+        self.sync_style_from(index);
         self.editing_text = Some(index);
         self.changed();
     }
@@ -592,6 +710,11 @@ fn text_extent(text: &str, style: Style) -> SIZE {
 #[cfg(test)]
 mod tests {
     use super::*;
+    impl Document {
+        fn pick(&self, point: POINT) -> Option<ObjectHit> {
+            self.pick_with_dpi(point, clip(), |_| 96)
+        }
+    }
     fn clip() -> RECT {
         RECT {
             left: 0,
@@ -611,6 +734,154 @@ mod tests {
         doc.begin(p(40, 40), clip(), 96);
         doc.end(p(140, 100), clip());
         doc
+    }
+
+    #[test]
+    fn deleting_a_dragged_mask_cancels_the_drag_and_preserves_its_neighbour() {
+        for has_neighbour in [false, true] {
+            let mut doc = Document {
+                tool: Some(Tool::Redact),
+                ..Default::default()
+            };
+            doc.begin(p(30, 40), clip(), 96);
+            doc.end(p(170, 100), clip());
+            if has_neighbour {
+                doc.begin(p(200, 50), clip(), 96);
+                doc.end(p(340, 110), clip());
+            }
+            let original = doc.marks.clone();
+            doc.tool = Some(Tool::Select);
+            doc.begin_transform(doc.pick(p(80, 70)).unwrap(), p(80, 70));
+            doc.update_transform(p(100, 90), clip());
+            doc.delete_selected();
+            assert!(!doc.is_transforming());
+            doc.end_transform(p(105, 95), clip());
+            assert!(doc.marks == original[1..]);
+            doc.undo();
+            assert!(doc.marks == original);
+        }
+    }
+
+    #[test]
+    fn cropped_redaction_handles_resize_from_the_visible_edges() {
+        let mut doc = Document {
+            tool: Some(Tool::Redact),
+            ..Default::default()
+        };
+        doc.begin(p(30, 40), clip(), 144);
+        doc.end(p(330, 240), clip());
+        let cropped = RECT {
+            left: 95,
+            top: 80,
+            right: 235,
+            bottom: 185,
+        };
+        let original = doc.marks[0].clone();
+        for (corner, handle) in doc.selected_handles_in(cropped) {
+            let hit = doc.pick_with_dpi(corner, cropped, |_| 144).unwrap();
+            assert_eq!(hit.handle, Some(handle));
+            doc.begin_transform(hit, corner);
+            doc.end_transform(corner, cropped);
+            assert!(doc.marks[0] == original);
+            let x = if corner.x == cropped.left { 10 } else { -10 };
+            let y = if corner.y == cropped.top { 15 } else { -15 };
+            let target = p(corner.x + x, corner.y + y);
+            doc.begin_transform(hit, corner);
+            doc.end_transform(target, cropped);
+            assert!(doc.selected_handles_in(cropped).contains(&(target, handle)));
+            doc.undo();
+            assert!(doc.marks[0] == original);
+            doc.selected = Some(0);
+        }
+    }
+
+    #[test]
+    fn redactions_can_cover_ink_and_be_moved_resized_and_undone() {
+        let mut doc = rectangle();
+        doc.deselect();
+        doc.tool = Some(Tool::Redact);
+        assert!(doc.pick(p(40, 40)).is_none());
+        doc.begin(p(40, 40), clip(), 96);
+        doc.end(p(150, 100), clip());
+        doc.add_text(p(60, 50), "secret".into(), Style::default());
+        doc.deselect();
+        doc.tool = Some(Tool::Select);
+        let hit = doc.pick(p(75, 60)).unwrap();
+        assert_eq!(hit.index, 1);
+        doc.begin_transform(hit, p(75, 60));
+        doc.end_transform(p(85, 70), clip());
+        assert!(doc.is_redaction_active());
+        assert_eq!(doc.selected_bounds().unwrap().left, 50);
+        doc.begin_transform(doc.pick(p(160, 110)).unwrap(), p(160, 110));
+        doc.end_transform(p(180, 130), clip());
+        assert_eq!(doc.selected_bounds().unwrap().bottom, 130);
+        doc.delete_selected();
+        assert!(!doc.has_redactions());
+        doc.undo();
+        doc.undo();
+        doc.undo();
+        assert_eq!(doc.marks[1].bounds().left, 40);
+        assert_eq!(doc.marks[1].bounds().bottom, 100);
+    }
+
+    #[test]
+    fn redacting_adjacent_lines_preserves_tool_and_isolates_style_from_ink() {
+        let mut doc = Document {
+            tool: Some(Tool::Rectangle),
+            ..Default::default()
+        };
+        doc.set_color(2);
+        doc.set_weight(2);
+        doc.begin(p(20, 20), clip(), 96);
+        doc.end(p(120, 60), clip());
+
+        // Switch to Redact and draw line 1.
+        doc.deselect();
+        doc.tool = Some(Tool::Redact);
+        doc.begin(p(40, 100), clip(), 96);
+        assert!(doc.draft_redaction_frame(clip()).is_none());
+        doc.update(p(160, 100), clip());
+        // Horizontal swipe still gets a live guide frame before pulling down.
+        assert!(doc.draft_redaction_frame(clip()).is_some());
+        doc.end(p(160, 118), clip());
+        assert_eq!(
+            doc.selected_frame(clip()),
+            Some(RECT {
+                left: 38,
+                top: 98,
+                right: 163,
+                bottom: 121
+            })
+        );
+
+        // Adjusting a corner handle must NOT hijack the active Redact tool back to Select.
+        let handle_hit = doc.pick(p(163, 121)).unwrap();
+        assert_eq!(handle_hit.handle, Some(Handle::BottomRight));
+        doc.begin_transform(handle_hit, p(163, 121));
+        doc.end_transform(p(170, 121), clip());
+        assert_eq!(doc.tool, Some(Tool::Redact));
+
+        // Clicking 4px below line 1's visual bottom (121 + 4 = 125) must NOT grab line 1,
+        // even though active stroke weight is Thick (2).
+        assert!(doc.pick(p(80, 125)).is_none());
+        doc.begin(p(40, 125), clip(), 96);
+        doc.end(p(150, 142), clip());
+        assert_eq!(doc.marks.len(), 3);
+
+        // Clicking an older unselected redaction while still in Redact starts a new overlap
+        // rather than grabbing the older mask.
+        assert!(doc.pick(p(80, 110)).is_none());
+
+        // Selecting a redaction must preserve the user's preferred ink color and weight.
+        doc.deselect();
+        doc.tool = Some(Tool::Select);
+        doc.set_color(3);
+        doc.set_weight(0);
+        let mask_hit = doc.pick(p(80, 110)).unwrap();
+        doc.begin_transform(mask_hit, p(80, 110));
+        doc.end_transform(p(80, 110), clip());
+        assert_eq!(doc.style.color, 3);
+        assert_eq!(doc.style.weight, 0);
     }
 
     #[test]
@@ -640,7 +911,7 @@ mod tests {
         let mut doc = rectangle();
         assert!(doc.nudge_selected(200, 0, clip()));
         let click = p(233, 40); // 7px from the enlarged handle at (240, 40).
-        let hit = doc.pick_with_dpi(click, dpi_at).unwrap();
+        let hit = doc.pick_with_dpi(click, clip(), dpi_at).unwrap();
         assert_eq!(hit.handle, Some(Handle::TopLeft));
         assert_eq!(doc.marks[0].style().dpi, 96);
         doc.begin_transform(hit, click);
@@ -663,9 +934,12 @@ mod tests {
         doc.end(p(340, 100), clip());
         assert!(doc.nudge_selected(-200, 0, clip()));
         assert_eq!(doc.marks[0].style().dpi, 192);
-        assert_eq!(doc.pick_with_dpi(p(33, 40), dpi_at).unwrap().handle, None);
         assert_eq!(
-            doc.pick_with_dpi(p(34, 40), dpi_at).unwrap().handle,
+            doc.pick_with_dpi(p(33, 40), clip(), dpi_at).unwrap().handle,
+            None
+        );
+        assert_eq!(
+            doc.pick_with_dpi(p(34, 40), clip(), dpi_at).unwrap().handle,
             Some(Handle::TopLeft)
         );
     }
@@ -682,7 +956,7 @@ mod tests {
         let click = p(194, 140); // Pointer is on the other monitor from the handle.
         assert_eq!(dpi_at(click), 96);
         assert_eq!(
-            doc.pick_with_dpi(click, dpi_at).unwrap().handle,
+            doc.pick_with_dpi(click, clip(), dpi_at).unwrap().handle,
             Some(Handle::BottomRight)
         );
     }

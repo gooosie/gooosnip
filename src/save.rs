@@ -141,9 +141,13 @@ mod tests {
                 0, 0, 255, 255, 0, 255, 0, 255, 255, 0, 0, 255, 255, 255, 255, 255,
             ],
         };
+        // Replacing a larger, unredacted image must not leave its trailing data.
+        std::fs::write(&path, [0xa5; 4096]).unwrap();
         write_png(&path, &image)?;
         let result = (|| -> Result<()> {
-            assert_eq!(&std::fs::read(&path).unwrap()[..8], b"\x89PNG\r\n\x1a\n");
+            let bytes = std::fs::read(&path).unwrap();
+            assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
+            assert!(bytes.ends_with(b"IEND\xaeB\x60\x82"));
             let _com = ComApartment::initialize()?;
             let filename: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
             unsafe {

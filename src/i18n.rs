@@ -130,6 +130,15 @@ pub(crate) fn tool_text() -> &'static str {
         "텍스트 · T"
     )
 }
+pub(crate) fn tool_redact() -> &'static str {
+    tr!(
+        "Redact · M",
+        "打码 · M",
+        "遮蔽 · M",
+        "マスク · M",
+        "가리기 · M"
+    )
+}
 pub(crate) fn tool_undo() -> &'static str {
     tr!(
         "Undo · Ctrl+Z",
@@ -195,6 +204,9 @@ pub(crate) fn tool_cancel() -> &'static str {
         "キャンセル · Esc",
         "취소 · Esc"
     )
+}
+pub(crate) fn tool_cancel_plain() -> &'static str {
+    tr!("Cancel", "取消", "取消", "キャンセル", "취소")
 }
 pub(crate) fn color_name(index: usize) -> &'static str {
     match index {

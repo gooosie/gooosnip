@@ -3,6 +3,7 @@ use std::{
     cell::{Cell, RefCell},
     mem::size_of,
     path::PathBuf,
+    time::Instant,
 };
 use windows::{
     core::{w, Error, Result, HSTRING},
@@ -38,6 +39,7 @@ use crate::{
 
 const CLASS_NAME: windows::core::PCWSTR = w!("gooosnip.FrozenOverlay");
 const TEXT_RESIZE_MESSAGE: u32 = WM_APP + 27;
+const PARTICLE_TIMER: usize = 0x4d53;
 
 pub(crate) struct SelectionOutput {
     pub(crate) image: CroppedImage,
@@ -70,6 +72,11 @@ struct State {
     annotations: RefCell<Document>,
     renderer: Renderer,
     annotation_surface: RefCell<Option<AnnotationSurface>>,
+    animation_start: Instant,
+    animations_enabled: bool,
+    particle_time: Cell<f32>,
+    animating: Cell<bool>,
+    redaction_fades: RefCell<Vec<(usize, f32)>>,
     text_input: RefCell<Option<TextInput>>,
     resizing_text: Cell<bool>,
     ocr_client: crate::ocr_service::Client,
@@ -99,7 +106,38 @@ impl State {
 struct AnnotationSurface {
     rect: RECT,
     revision: u64,
+    inline: bool,
+    masks: annotation::Redactions,
+    next_frame: Cell<Instant>,
+    bits: std::ptr::NonNull<u8>,
     bitmap: Bitmap,
+}
+impl AnnotationSurface {
+    fn animate(&self, seconds: f32, hwnd: HWND) -> Result<()> {
+        let len = crate::capture::pixel_len(
+            self.rect.right - self.rect.left,
+            self.rect.bottom - self.rect.top,
+        )?;
+        // The bitmap owns this top-down DIB. Finish queued reads before writing it,
+        // and release the slice before calling any more window functions.
+        unsafe {
+            GdiFlush().ok()?;
+            self.masks.animate_paint(
+                std::slice::from_raw_parts_mut(self.bits.as_ptr(), len),
+                seconds,
+            );
+        }
+        for mut r in self.masks.animated_rects() {
+            r.left += self.rect.left;
+            r.right += self.rect.left;
+            r.top += self.rect.top;
+            r.bottom += self.rect.top;
+            unsafe {
+                let _ = InvalidateRect(hwnd, Some(&r), false);
+            }
+        }
+        Ok(())
+    }
 }
 struct TextInput {
     window: Window,
@@ -171,6 +209,11 @@ pub(crate) fn select_region_with_ocr(
         annotations: RefCell::new(Document::default()),
         renderer: Renderer::new()?,
         annotation_surface: RefCell::new(None),
+        animation_start: Instant::now(),
+        animations_enabled: system_animations_enabled(),
+        particle_time: Cell::new(0.0),
+        animating: Cell::new(false),
+        redaction_fades: RefCell::new(Vec::new()),
         text_input: RefCell::new(None),
         resizing_text: Cell::new(false),
         ocr_client,
@@ -253,13 +296,16 @@ pub(crate) fn select_region_with_ocr(
         .get()
         .map(|rect| {
             let mut image = state.screen.crop(rect)?;
-            state.renderer.apply(
+            state.renderer.render_with_backdrop(
                 &mut image,
                 POINT {
                     x: rect.left,
                     y: rect.top,
                 },
                 &state.annotations.borrow(),
+                state.particle_time.get(),
+                false,
+                Some(screen_backdrop(&state.screen)),
             )?;
             Ok(SelectionOutput {
                 image,
@@ -317,6 +363,21 @@ unsafe fn handle_message(
             ocr::inspect(state, &mut *(lparam.0 as *mut ocr::Snapshot));
         }
         WM_TIMER if wparam.0 == ocr::TIMER => ocr::poll(hwnd, state)?,
+        WM_TIMER if wparam.0 == PARTICLE_TIMER => {
+            if state.animating.get() && !state.saving.get() {
+                if let Some(surface) = state.annotation_surface.borrow().as_ref() {
+                    let now = Instant::now();
+                    if now >= surface.next_frame.get() {
+                        let seconds = now.duration_since(state.animation_start).as_secs_f32();
+                        surface.animate(seconds, hwnd)?;
+                        state.particle_time.set(seconds);
+                        // Leave time for input and painting on slower machines.
+                        // Fast frames still run at the normal 33 ms cadence.
+                        surface.next_frame.set(Instant::now() + now.elapsed() / 2);
+                    }
+                }
+            }
+        }
         WM_KEYDOWN if state.ocr.borrow().is_some() => ocr::key(hwnd, state, wparam)?,
         WM_SYSKEYDOWN if wparam.0 == VK_ESCAPE.0 as usize && state.ocr.borrow().is_some() => {
             ocr::stop(hwnd, state)
@@ -334,6 +395,27 @@ unsafe fn handle_message(
         WM_PAINT => {
             let paint = Paint::begin(hwnd);
             paint_frame(&paint, state)?;
+            let animate = state.animations_enabled
+                && state.annotation_surface.borrow().as_ref().is_some_and(|s| {
+                    !s.inline
+                        && state.selection.get().rect() == Some(s.rect)
+                        && s.masks.has_animated_particles()
+                });
+            if animate != state.animating.get() {
+                if animate {
+                    let started = SetTimer(hwnd, PARTICLE_TIMER, 33, None) != 0;
+                    state.animating.set(started);
+                    if !started && !state.redaction_fades.borrow().is_empty() {
+                        // Never leave a committed mask frozen in its blur transition.
+                        state.redaction_fades.borrow_mut().clear();
+                        state.annotation_surface.borrow_mut().take();
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                } else {
+                    let _ = KillTimer(hwnd, PARTICLE_TIMER);
+                    state.animating.set(false);
+                }
+            }
         }
         WM_SETCURSOR => {
             update_cursor(state, cursor_position(state)?)?;
@@ -402,7 +484,7 @@ unsafe fn handle_message(
                 let hit = state
                     .annotations
                     .borrow()
-                    .pick_with_dpi(point, |center| monitor_dpi_at(&state.screen, center));
+                    .pick_with_dpi(point, rect, |center| monitor_dpi_at(&state.screen, center));
                 if message == WM_LBUTTONDBLCLK {
                     if let Some(hit) = hit {
                         if state.annotations.borrow().text(hit.index).is_some() {
@@ -424,6 +506,8 @@ unsafe fn handle_message(
                         if tool == Tool::Text {
                             begin_text(hwnd, state, point, rect, None)?;
                         } else if tool != Tool::Select {
+                            // A new stroke must never reveal a previous mask mid-fade.
+                            state.redaction_fades.borrow_mut().clear();
                             state.annotations.borrow_mut().begin(
                                 point,
                                 rect,
@@ -447,6 +531,7 @@ unsafe fn handle_message(
             }
             if hit == Hit::Draw {
                 state.annotations.borrow_mut().clear();
+                state.redaction_fades.borrow_mut().clear();
             }
             selection.begin_with_window_and_dpi(
                 point,
@@ -551,10 +636,24 @@ unsafe fn handle_message(
         }
         WM_LBUTTONUP if state.annotations.borrow().is_drawing() => {
             if let Some(rect) = state.selection.get().confirmed_rect() {
-                state
-                    .annotations
-                    .borrow_mut()
-                    .end(mouse_position(state, lparam)?, rect);
+                let point = mouse_position(state, lparam)?;
+                let committed_redaction = {
+                    let mut doc = state.annotations.borrow_mut();
+                    let was_redact = doc.is_drawing_redaction();
+                    doc.end(point, rect);
+                    if was_redact {
+                        doc.selected_redaction_index()
+                    } else {
+                        None
+                    }
+                };
+                if state.animations_enabled {
+                    if let Some(index) = committed_redaction {
+                        let now = state.animation_start.elapsed().as_secs_f32();
+                        state.particle_time.set(now);
+                        state.redaction_fades.borrow_mut().push((index, now));
+                    }
+                }
             }
             if GetCapture() == hwnd {
                 ReleaseCapture()?;
@@ -609,6 +708,7 @@ unsafe fn handle_message(
         }
         WM_KEYDOWN if wparam.0 == 0x5a && GetKeyState(VK_CONTROL.0 as i32) < 0 => {
             state.annotations.borrow_mut().undo();
+            state.redaction_fades.borrow_mut().clear();
             if GetCapture() == hwnd {
                 ReleaseCapture()?;
             }
@@ -628,7 +728,13 @@ unsafe fn handle_message(
             perform_action(hwnd, state, action)?;
         }
         WM_KEYDOWN if wparam.0 == VK_DELETE.0 as usize || wparam.0 == VK_BACK.0 as usize => {
+            let was_transforming = state.annotations.borrow().is_transforming();
             state.annotations.borrow_mut().delete_selected();
+            state.redaction_fades.borrow_mut().clear();
+            if was_transforming && GetCapture() == hwnd {
+                // ReleaseCapture synchronously sends WM_CAPTURECHANGED.
+                ReleaseCapture()?;
+            }
             let _ = InvalidateRect(hwnd, None, false);
         }
         WM_KEYDOWN
@@ -667,6 +773,7 @@ unsafe fn handle_message(
                 0x41 => Some(Action::Arrow),
                 0x50 => Some(Action::Pen),
                 0x54 => Some(Action::Text),
+                0x4d => Some(Action::Redact),
                 0x4f if state.ocr_client.is_available() => Some(Action::Ocr),
                 _ => None,
             };
@@ -722,6 +829,9 @@ unsafe fn finish(hwnd: HWND, state: &State, selection: Option<RECT>) {
         return;
     }
     state.result.set(selection);
+    if state.animating.replace(false) {
+        let _ = KillTimer(hwnd, PARTICLE_TIMER);
+    }
     ocr::stop(hwnd, state);
     state.pressed_button.set(None);
     let input = state.text_input.borrow_mut().take();
@@ -803,12 +913,11 @@ unsafe fn update_cursor(state: &State, point: POINT) -> Result<()> {
         return Ok(());
     }
     if let Some(tool) = doc.tool {
-        let hit = doc.pick_with_dpi(point, |center| monitor_dpi_at(&state.screen, center));
-        let inside = state
-            .selection
-            .get()
-            .confirmed_rect()
-            .is_some_and(|rect| crate::toolbar::contains(rect, point));
+        let clip = state.selection.get().confirmed_rect();
+        let hit = clip.and_then(|rect| {
+            doc.pick_with_dpi(point, rect, |center| monitor_dpi_at(&state.screen, center))
+        });
+        let inside = clip.is_some_and(|rect| crate::toolbar::contains(rect, point));
         SetCursor(if let Some(hit) = hit {
             state.cursors.for_hit(hit.cursor())
         } else if !inside || tool == Tool::Select {
@@ -845,12 +954,15 @@ fn toolbar_layout(state: &State) -> Result<Option<Toolbar>> {
                 },
             )?;
             let ocr_active = state.ocr.borrow().is_some();
+            let doc = state.annotations.borrow();
             Ok(Toolbar::with_config(
                 selection,
                 monitor.bounds,
                 monitor.dpi,
                 ToolbarConfig {
-                    annotation_options: !ocr_active && state.annotations.borrow().tool.is_some(),
+                    annotation_options: !ocr_active
+                        && doc.tool.is_some()
+                        && !doc.is_redaction_active(),
                     ocr_available: state.ocr_client.is_available(),
                     ocr_active,
                 },
@@ -891,8 +1003,14 @@ unsafe fn perform_action(hwnd: HWND, state: &State, action: Action) -> Result<()
         };
     } else {
         match action {
-            Action::Undo => state.annotations.borrow_mut().undo(),
-            Action::Clear => state.annotations.borrow_mut().clear(),
+            Action::Undo => {
+                state.annotations.borrow_mut().undo();
+                state.redaction_fades.borrow_mut().clear();
+            }
+            Action::Clear => {
+                state.annotations.borrow_mut().clear();
+                state.redaction_fades.borrow_mut().clear();
+            }
             Action::Color(color) => state.annotations.borrow_mut().set_color(color),
             Action::Weight(weight) => state.annotations.borrow_mut().set_weight(weight),
             _ => {}
@@ -948,9 +1066,18 @@ fn argb_colorref(color: u32) -> COLORREF {
     theme::rgb((color >> 16) as u8, (color >> 8) as u8, color as u8)
 }
 
+fn screen_backdrop(screen: &CapturedScreen) -> annotation::Backdrop<'_> {
+    annotation::Backdrop {
+        width: screen.width,
+        height: screen.height,
+        pixels: &screen.pixels,
+    }
+}
+
 fn draw_annotations(dc: HDC, state: &State, rect: RECT) -> Result<()> {
     let doc = state.annotations.borrow();
-    if !doc.has_marks() {
+    let inline = state.ocr.borrow().is_some();
+    if !doc.has_marks() || (inline && !doc.has_redactions()) {
         state.annotation_surface.borrow_mut().take();
         return Ok(());
     }
@@ -959,16 +1086,37 @@ fn draw_annotations(dc: HDC, state: &State, rect: RECT) -> Result<()> {
         .annotation_surface
         .borrow()
         .as_ref()
-        .is_none_or(|surface| surface.rect != rect || surface.revision != revision);
+        .is_none_or(|surface| {
+            surface.rect != rect || surface.revision != revision || surface.inline != inline
+        });
     if rebuild {
+        let seconds = if state.animations_enabled && !inline && doc.has_redactions() {
+            let elapsed = state.animation_start.elapsed().as_secs_f32();
+            state.particle_time.set(elapsed);
+            elapsed
+        } else {
+            state.particle_time.get()
+        };
+        let fades = {
+            let mut list = state.redaction_fades.borrow_mut();
+            list.retain(|&(_, start)| seconds - start < annotation::FADE_IN_SECONDS);
+            list.clone()
+        };
         let mut image = state.screen.crop(rect)?;
-        state.renderer.apply(
+        let masks = state.renderer.render_preview(
             &mut image,
             POINT {
                 x: rect.left,
                 y: rect.top,
             },
             &doc,
+            seconds,
+            inline,
+            annotation::PreviewOptions {
+                backdrop: Some(screen_backdrop(&state.screen)),
+                fades: &fades,
+                allow_blur_preview: !inline,
+            },
         )?;
         let (bitmap, bits) = Bitmap::new(image.width, image.height)?;
         unsafe {
@@ -977,6 +1125,10 @@ fn draw_annotations(dc: HDC, state: &State, rect: RECT) -> Result<()> {
         state.annotation_surface.replace(Some(AnnotationSurface {
             rect,
             revision,
+            inline,
+            masks,
+            next_frame: Cell::new(Instant::now()),
+            bits,
             bitmap,
         }));
     }
@@ -1002,10 +1154,31 @@ fn draw_annotations(dc: HDC, state: &State, rect: RECT) -> Result<()> {
 
 fn draw_object_selection(dc: HDC, state: &State, clip: RECT) -> Result<()> {
     let doc = state.annotations.borrow();
-    let Some(bounds) = doc.selected_bounds() else {
+    if let Some(frame) = doc.draft_redaction_frame(clip) {
+        let saved = unsafe { SaveDC(dc) };
+        if saved == 0 {
+            return Err(Error::from_win32());
+        }
+        let _restore = SavedDc { dc, saved };
+        unsafe {
+            let pal = theme::palette();
+            IntersectClipRect(dc, clip.left, clip.top, clip.right, clip.bottom);
+            let brush = HBRUSH(GetStockObject(DC_BRUSH).0);
+            SetDCBrushColor(dc, pal.accent.colorref());
+            let frame = RECT {
+                left: frame.left,
+                top: frame.top,
+                right: frame.right.max(frame.left + 1),
+                bottom: frame.bottom.max(frame.top + 1),
+            };
+            let _ = FrameRect(dc, &frame, brush);
+        }
+        return Ok(());
+    }
+    let Some(bounds) = doc.selected_frame(clip) else {
         return Ok(());
     };
-    let handles = doc.selected_handles();
+    let handles = doc.selected_handles_in(clip);
     let saved = unsafe { SaveDC(dc) };
     if saved == 0 {
         return Err(Error::from_win32());
@@ -1164,13 +1337,16 @@ fn text_background_bounds(bounds: RECT, previous: Option<RECT>, clip: RECT, dpi:
 
 fn make_text_background(state: &State, bounds: RECT) -> Result<(Bitmap, BackgroundBrush)> {
     let mut image = state.screen.crop(bounds)?;
-    state.renderer.apply(
+    state.renderer.render_with_backdrop(
         &mut image,
         POINT {
             x: bounds.left,
             y: bounds.top,
         },
         &state.annotations.borrow(),
+        state.particle_time.get(),
+        false,
+        Some(screen_backdrop(&state.screen)),
     )?;
     let (bitmap, bits) = Bitmap::new(image.width, image.height)?;
     unsafe {
@@ -1411,6 +1587,15 @@ fn paint_frame(paint: &Paint, state: &State) -> Result<()> {
     let width = state.screen.width;
     let height = state.screen.height;
     unsafe {
+        // Timer paints only need the masked regions, even on a multi-monitor desktop.
+        let dirty = paint.info.rcPaint;
+        IntersectClipRect(
+            buffer.dc(),
+            dirty.left,
+            dirty.top,
+            dirty.right,
+            dirty.bottom,
+        );
         BitBlt(buffer.dc(), 0, 0, width, height, dark.dc(), 0, 0, SRCCOPY)?;
         let selection = state.selection.get();
         if let Some(rect) = selection.rect() {
@@ -1429,10 +1614,9 @@ fn paint_frame(paint: &Paint, state: &State) -> Result<()> {
                     SRCCOPY,
                 )?;
                 let inline = state.ocr.borrow().is_some();
+                draw_annotations(buffer.dc(), state, rect)?;
                 if inline {
                     ocr::draw(buffer.dc(), state)?;
-                } else {
-                    draw_annotations(buffer.dc(), state, rect)?;
                 }
                 if let Some(input) = state.text_input.borrow().as_ref() {
                     // Draw a subtle 1px accent focus frame outside the active
@@ -1627,6 +1811,9 @@ fn draw_dimensions_in_bounds(
         right: left + width,
         bottom: top + height,
     };
+    if !panel_visible(dc, rect, font) {
+        return Ok(());
+    }
     unsafe {
         let pal = theme::palette();
         theme::draw_panel(
@@ -1765,6 +1952,50 @@ fn draw_toolbar_state(
 ) -> Result<RECT> {
     draw_toolbar_state_with_ocr(dc, toolbar, font, hovered, pressed, document, None)
 }
+// Skip the offscreen panel and icon compositing during particle-only repaints.
+// Include the shadow in the test so a moving mask under it still looks correct.
+fn panel_visible(dc: HDC, mut rect: RECT, font: &TooltipFont) -> bool {
+    let pad = font.scaled(14);
+    rect.left -= pad;
+    rect.top -= pad;
+    rect.right += pad;
+    rect.bottom += pad;
+    unsafe { RectVisible(dc, &rect).as_bool() }
+}
+
+fn system_animations_enabled() -> bool {
+    let mut enabled: i32 = 1;
+    let result = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some((&mut enabled as *mut i32).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    result.is_err() || enabled != 0
+}
+
+fn toolbar_hint_label(action: Action, ocr: Option<&ocr::Session>) -> &'static str {
+    if let Some(session) = ocr {
+        match action {
+            Action::Ocr => crate::i18n::tool_ocr_back(),
+            Action::Copy => crate::i18n::tool_copy_plain(),
+            Action::Cancel => crate::i18n::tool_cancel_plain(),
+            Action::OcrCopyText => {
+                if session.has_selection() {
+                    crate::i18n::ocr_copy_selected_tip()
+                } else {
+                    crate::i18n::ocr_copy_all_tip()
+                }
+            }
+            _ => action.label(),
+        }
+    } else {
+        action.label()
+    }
+}
+
 fn draw_toolbar_state_with_ocr(
     dc: HDC,
     toolbar: &Toolbar,
@@ -1774,6 +2005,11 @@ fn draw_toolbar_state_with_ocr(
     document: &Document,
     ocr: Option<&ocr::Session>,
 ) -> Result<RECT> {
+    let toolbar_visible = panel_visible(dc, toolbar.bounds, font);
+    let hint_action = hovered.filter(|_| pressed.is_none());
+    if !toolbar_visible && hint_action.is_none() {
+        return Ok(toolbar.bounds);
+    }
     let saved = unsafe { SaveDC(dc) };
     if saved == 0 {
         return Err(Error::from_win32());
@@ -1785,180 +2021,189 @@ fn draw_toolbar_state_with_ocr(
         if old_font.is_invalid() || old_font.0 as isize == -1 {
             return Err(Error::from_win32());
         }
-        theme::draw_panel(
-            dc,
-            toolbar.bounds,
-            font.scaled(10) as f32,
-            font.dpi,
-            PanelStyle {
-                fill: pal.surface,
-                border: Some(pal.border),
-                top_highlight: true,
-                shadow: true,
-            },
-        )?;
-        for divider in &toolbar.dividers {
-            if divider.bottom > divider.top {
-                let brush = HBRUSH(GetStockObject(DC_BRUSH).0);
-                SetDCBrushColor(dc, pal.divider.colorref());
-                let _ = FillRect(dc, divider, brush);
-            }
-        }
-        if let (Some(status_rect), Some(session)) = (toolbar.ocr_status_rect, ocr) {
-            let mut text: Vec<u16> = session.status_text().encode_utf16().collect();
-            let mut inner = status_rect;
-            SetBkMode(dc, TRANSPARENT);
-            let status_color = if session.has_selection() || session.status_text().contains('✓') {
-                pal.text_primary
-            } else {
-                pal.text_muted
-            };
-            SetTextColor(dc, status_color.colorref());
-            let _ = DrawTextW(
-                dc,
-                &mut text,
-                &mut inner,
-                DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
-            );
-        }
-        SetBkMode(dc, TRANSPARENT);
-        SetTextColor(dc, pal.text_primary.colorref());
-        for (action, rect) in toolbar.buttons.iter().copied() {
-            let selected = (action == Action::Ocr && ocr.is_some())
-                || (action.tool().is_some() && action.tool() == document.tool)
-                || matches!(action, Action::Color(color) if color == document.style.color)
-                || matches!(action, Action::Weight(weight) if weight == document.style.weight);
-            let disabled = is_action_disabled(action, document, ocr);
-            let active = hovered == Some(action) && !disabled;
-            let down = active && pressed == Some(action);
-            if let Action::Color(color) = action {
-                if active && !selected {
-                    theme::draw_panel(
-                        dc,
-                        rect,
-                        font.scaled(6) as f32,
-                        font.dpi,
-                        PanelStyle {
-                            fill: pal.surface_hover,
-                            border: None,
-                            top_highlight: false,
-                            shadow: false,
-                        },
-                    )?;
-                }
-                let argb = annotation::COLORS[color.min(annotation::COLORS.len() - 1)];
-                let swatch = theme::Rgb::new((argb >> 16) as u8, (argb >> 8) as u8, argb as u8);
-                theme::draw_color_swatch(dc, rect, swatch, font.dpi, selected, active)?;
-                continue;
-            }
-            // Keep exactly ONE blue primary CTA on screen at any time:
-            // - Normal / Annotation mode: Row 1 Copy Screenshot
-            // - OCR mode: Row 2 Copy Text ("复制选中" / "复制全文")
-            let is_primary_cta = if ocr.is_some() {
-                action == Action::OcrCopyText && !disabled
-            } else {
-                action == Action::Copy && !disabled
-            };
-            let is_ocr_text_btn = matches!(action, Action::OcrCopyText | Action::OcrSelectAll);
-            let fill = if is_primary_cta {
-                if down {
-                    pal.accent_pressed
-                } else if active {
-                    pal.accent_hover
-                } else {
-                    pal.accent
-                }
-            } else if selected {
-                if down {
-                    pal.surface_pressed
-                } else {
-                    pal.accent_tint
-                }
-            } else if down {
-                pal.surface_pressed
-            } else if active {
-                pal.surface_hover
-            } else if is_ocr_text_btn {
-                pal.secondary_button
-            } else {
-                pal.surface
-            };
-            if is_primary_cta || is_ocr_text_btn || active || down || selected {
-                theme::draw_panel(
-                    dc,
-                    rect,
-                    font.scaled(6) as f32,
-                    font.dpi,
-                    PanelStyle {
-                        fill,
-                        border: if selected {
-                            Some(pal.accent)
-                        } else if is_ocr_text_btn && !is_primary_cta {
-                            Some(pal.border)
-                        } else {
-                            None
-                        },
-                        top_highlight: false,
-                        shadow: false,
-                    },
-                )?;
-            }
-            let foreground = if disabled {
-                pal.text_disabled.colorref()
-            } else if is_primary_cta {
-                pal.text_on_accent.colorref()
-            } else if selected {
-                pal.accent_text.colorref()
-            } else {
-                pal.text_primary.colorref()
-            };
-            if is_ocr_text_btn {
-                let text_label = match action {
-                    Action::OcrSelectAll => crate::i18n::ocr_select_all_btn(),
-                    Action::OcrCopyText => ocr.map_or_else(
-                        crate::i18n::ocr_copy_all_btn,
-                        ocr::Session::copy_button_label,
-                    ),
-                    _ => "",
-                };
-                let mut wide: Vec<u16> = text_label.encode_utf16().collect();
-                let mut text_rect = rect;
-                SetTextColor(dc, foreground);
-                let _ = DrawTextW(
-                    dc,
-                    &mut wide,
-                    &mut text_rect,
-                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-                );
-            } else {
-                draw_toolbar_icon(dc, rect, action, font.dpi, fill.colorref(), foreground)?;
-            }
-        }
+        let hint_layout = if let Some(action) = hint_action {
+            let label = toolbar_hint_label(action, ocr);
+            let rect = measure_toolbar_hint(dc, toolbar, font, action, label)?;
+            Some((rect, label))
+        } else {
+            None
+        };
         let mut occupied = toolbar.bounds;
-        if let Some(action) = hovered.filter(|_| pressed.is_none()) {
-            let label = if ocr.is_some() {
-                match action {
-                    Action::Ocr => crate::i18n::tool_ocr_back(),
-                    Action::Copy => crate::i18n::tool_copy_plain(),
-                    Action::OcrCopyText => {
-                        if ocr.is_some_and(ocr::Session::has_selection) {
-                            crate::i18n::ocr_copy_selected_tip()
-                        } else {
-                            crate::i18n::ocr_copy_all_tip()
-                        }
-                    }
-                    _ => action.label(),
-                }
-            } else {
-                action.label()
-            };
-            let hint = draw_toolbar_hint(dc, toolbar, font, action, label)?;
+        if let Some((hint, _)) = hint_layout {
             occupied = RECT {
                 left: occupied.left.min(hint.left),
                 top: occupied.top.min(hint.top),
                 right: occupied.right.max(hint.right),
                 bottom: occupied.bottom.max(hint.bottom),
             };
+        }
+        let hint_visible = hint_layout.is_some_and(|(rect, _)| panel_visible(dc, rect, font));
+        if !toolbar_visible && !hint_visible {
+            return Ok(occupied);
+        }
+        if toolbar_visible {
+            theme::draw_panel(
+                dc,
+                toolbar.bounds,
+                font.scaled(10) as f32,
+                font.dpi,
+                PanelStyle {
+                    fill: pal.surface,
+                    border: Some(pal.border),
+                    top_highlight: true,
+                    shadow: true,
+                },
+            )?;
+            for divider in &toolbar.dividers {
+                if divider.bottom > divider.top {
+                    let brush = HBRUSH(GetStockObject(DC_BRUSH).0);
+                    SetDCBrushColor(dc, pal.divider.colorref());
+                    let _ = FillRect(dc, divider, brush);
+                }
+            }
+            if let (Some(status_rect), Some(session)) = (toolbar.ocr_status_rect, ocr) {
+                let mut text: Vec<u16> = session.status_text().encode_utf16().collect();
+                let mut inner = status_rect;
+                SetBkMode(dc, TRANSPARENT);
+                let status_color = if session.has_selection() || session.status_text().contains('✓')
+                {
+                    pal.text_primary
+                } else {
+                    pal.text_muted
+                };
+                SetTextColor(dc, status_color.colorref());
+                let _ = DrawTextW(
+                    dc,
+                    &mut text,
+                    &mut inner,
+                    DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
+                );
+            }
+            SetBkMode(dc, TRANSPARENT);
+            SetTextColor(dc, pal.text_primary.colorref());
+            for (action, rect) in toolbar.buttons.iter().copied() {
+                let selected = (action == Action::Ocr && ocr.is_some())
+                    || (action.tool().is_some() && action.tool() == document.tool)
+                    || matches!(action, Action::Color(color) if color == document.style.color)
+                    || matches!(action, Action::Weight(weight) if weight == document.style.weight);
+                let disabled = is_action_disabled(action, document, ocr);
+                let active = hovered == Some(action) && !disabled;
+                let down = active && pressed == Some(action);
+                if let Action::Color(color) = action {
+                    if active && !selected {
+                        theme::draw_panel(
+                            dc,
+                            rect,
+                            font.scaled(6) as f32,
+                            font.dpi,
+                            PanelStyle {
+                                fill: pal.surface_hover,
+                                border: None,
+                                top_highlight: false,
+                                shadow: false,
+                            },
+                        )?;
+                    }
+                    let argb = annotation::COLORS[color.min(annotation::COLORS.len() - 1)];
+                    let swatch = theme::Rgb::new((argb >> 16) as u8, (argb >> 8) as u8, argb as u8);
+                    theme::draw_color_swatch(dc, rect, swatch, font.dpi, selected, active)?;
+                    continue;
+                }
+                // Keep exactly ONE blue primary CTA on screen at any time:
+                // - Normal / Annotation mode: Row 1 Copy Screenshot
+                // - OCR mode: Row 2 Copy Text ("复制选中" / "复制全文")
+                let is_primary_cta = if ocr.is_some() {
+                    action == Action::OcrCopyText && !disabled
+                } else {
+                    action == Action::Copy && !disabled
+                };
+                let is_ocr_text_btn = matches!(action, Action::OcrCopyText | Action::OcrSelectAll);
+                let is_clear_hot = action == Action::Clear && (active || down);
+                let fill = if is_primary_cta {
+                    if down {
+                        pal.accent_pressed
+                    } else if active {
+                        pal.accent_hover
+                    } else {
+                        pal.accent
+                    }
+                } else if is_clear_hot {
+                    pal.danger_surface
+                } else if selected {
+                    if down {
+                        pal.surface_pressed
+                    } else {
+                        pal.accent_tint
+                    }
+                } else if down {
+                    pal.surface_pressed
+                } else if active {
+                    pal.surface_hover
+                } else if is_ocr_text_btn {
+                    pal.secondary_button
+                } else {
+                    pal.surface
+                };
+                if is_primary_cta || is_ocr_text_btn || active || down || selected {
+                    theme::draw_panel(
+                        dc,
+                        rect,
+                        font.scaled(6) as f32,
+                        font.dpi,
+                        PanelStyle {
+                            fill,
+                            border: if selected {
+                                Some(pal.accent)
+                            } else if is_clear_hot && down {
+                                Some(pal.danger)
+                            } else if is_ocr_text_btn && !is_primary_cta {
+                                Some(pal.border)
+                            } else {
+                                None
+                            },
+                            top_highlight: false,
+                            shadow: false,
+                        },
+                    )?;
+                }
+                let foreground = if disabled {
+                    pal.text_disabled.colorref()
+                } else if is_primary_cta {
+                    pal.text_on_accent.colorref()
+                } else if is_clear_hot {
+                    pal.danger_text.colorref()
+                } else if selected {
+                    pal.accent_text.colorref()
+                } else {
+                    pal.text_primary.colorref()
+                };
+                if is_ocr_text_btn {
+                    let text_label = match action {
+                        Action::OcrSelectAll => crate::i18n::ocr_select_all_btn(),
+                        Action::OcrCopyText => ocr.map_or_else(
+                            crate::i18n::ocr_copy_all_btn,
+                            ocr::Session::copy_button_label,
+                        ),
+                        _ => "",
+                    };
+                    let mut wide: Vec<u16> = text_label.encode_utf16().collect();
+                    let mut text_rect = rect;
+                    SetTextColor(dc, foreground);
+                    let _ = DrawTextW(
+                        dc,
+                        &mut wide,
+                        &mut text_rect,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+                } else {
+                    draw_toolbar_icon(dc, rect, action, font.dpi, fill.colorref(), foreground)?;
+                }
+            }
+        }
+        if hint_visible {
+            if let Some((rect, label)) = hint_layout {
+                draw_toolbar_hint_rect(dc, rect, font, label)?;
+            }
         }
         Ok(occupied)
     }
@@ -2081,6 +2326,41 @@ fn draw_toolbar_icon(
                 line(&[(5.5, 7.2), (5.5, 5.0), (18.5, 5.0), (18.5, 7.2)])?;
                 line(&[(12.0, 5.0), (12.0, 19.0)])?;
                 line(&[(9.0, 19.0), (15.0, 19.0)])?;
+            }
+            Action::Redact => {
+                // Rounded square frame matching the stroke weight of Copy/Save/OCR,
+                // filled with a crisp 4x4 alternating mosaic checkerboard.
+                RoundRect(
+                    source.dc(),
+                    unit(4.5),
+                    unit(4.5),
+                    unit(19.5),
+                    unit(19.5),
+                    unit(4.0),
+                    unit(4.0),
+                )
+                .ok()?;
+                SelectObject(source.dc(), GetStockObject(NULL_PEN));
+                SetDCBrushColor(source.dc(), foreground);
+                SelectObject(source.dc(), stock_brush);
+                let origin = 6.4;
+                let step = 2.8;
+                for row in 0..4 {
+                    for col in 0..4 {
+                        if (row + col) % 2 != 0 {
+                            continue;
+                        }
+                        let left = origin + col as f32 * step;
+                        let top = origin + row as f32 * step;
+                        let cell = RECT {
+                            left: unit(left),
+                            top: unit(top),
+                            right: unit(left + step),
+                            bottom: unit(top + step),
+                        };
+                        let _ = FillRect(source.dc(), &cell, stock_brush);
+                    }
+                }
             }
             Action::Undo => {
                 // Smooth circular-arc undo arrow.
@@ -2285,23 +2565,14 @@ pub(crate) fn draw_close_button(
     )
 }
 
-unsafe fn draw_toolbar_hint(
+unsafe fn measure_toolbar_hint(
     dc: HDC,
     toolbar: &Toolbar,
     font: &TooltipFont,
     action: Action,
     label: &str,
 ) -> Result<RECT> {
-    let saved = SaveDC(dc);
-    if saved == 0 {
-        return Err(Error::from_win32());
-    }
-    let _restore = SavedDc { dc, saved };
-    let previous = SelectObject(dc, font.handle);
-    if previous.is_invalid() || previous.0 as isize == -1 {
-        return Err(Error::from_win32());
-    }
-    let mut text: Vec<u16> = label.encode_utf16().collect();
+    let text: Vec<u16> = label.encode_utf16().collect();
     let mut extent = SIZE::default();
     GetTextExtentPoint32W(dc, &text, &mut extent).ok()?;
     let button = toolbar
@@ -2321,12 +2592,30 @@ unsafe fn draw_toolbar_hint(
         toolbar.bounds.top - gap - height
     })
     .clamp(toolbar.monitor.top, toolbar.monitor.bottom - height);
-    let rect = RECT {
+    Ok(RECT {
         left,
         top,
         right: left + width,
         bottom: top + height,
-    };
+    })
+}
+
+unsafe fn draw_toolbar_hint_rect(
+    dc: HDC,
+    rect: RECT,
+    font: &TooltipFont,
+    label: &str,
+) -> Result<()> {
+    let saved = SaveDC(dc);
+    if saved == 0 {
+        return Err(Error::from_win32());
+    }
+    let _restore = SavedDc { dc, saved };
+    let previous = SelectObject(dc, font.handle);
+    if previous.is_invalid() || previous.0 as isize == -1 {
+        return Err(Error::from_win32());
+    }
+    let mut text: Vec<u16> = label.encode_utf16().collect();
     let pal = theme::palette();
     theme::draw_panel(
         dc,
@@ -2352,7 +2641,7 @@ unsafe fn draw_toolbar_hint(
     {
         return Err(Error::from_win32());
     }
-    Ok(rect)
+    Ok(())
 }
 
 struct SavedDc {
@@ -3231,8 +3520,8 @@ mod tests {
                     ),
                     (
                         card2,
-                        if is_zh { "绿色便携" } else { "Portable" },
-                        if is_zh { "解压即用" } else { "Zero Setup" },
+                        if is_zh { "隐私打码" } else { "Redaction" },
+                        "728 416",
                         theme::Rgb::new(53, 201, 135),
                     ),
                 ] {
@@ -3325,12 +3614,15 @@ mod tests {
             bottom: 384,
         };
         let mut doc = Document::default();
-        // Just ONE restrained annotation: a crisp symmetric red callout around card 1.
+        // Show both an outline and an opaque particle redaction at native scale.
         doc.style.color = 0;
         doc.style.weight = 1;
         doc.tool = Some(annotation::Tool::Rectangle);
         doc.begin(POINT { x: 367, y: 231 }, sel, 96);
         doc.end(POINT { x: 593, y: 339 }, sel);
+        doc.tool = Some(Tool::Redact);
+        doc.begin(POINT { x: 625, y: 294 }, sel, 96);
+        doc.end(POINT { x: 767, y: 316 }, sel);
         doc.deselect();
         doc.tool = None;
 
@@ -3400,7 +3692,8 @@ mod tests {
 
                 // Iconic single-row floating toolbar with one understated hover hint.
                 let toolbar = Toolbar::new(sel, full, 96);
-                let area = draw_toolbar_state(dc, &toolbar, &font, Some(Action::Ocr), None, &doc)?;
+                let area =
+                    draw_toolbar_state(dc, &toolbar, &font, Some(Action::Redact), None, &doc)?;
                 draw_dimensions(dc, sel, &screen, &font, Some(area))?;
                 GdiFlush().ok()?;
             }
@@ -3499,5 +3792,78 @@ mod tests {
             }),
         );
         assert!(is_action_disabled(Action::Undo, &doc, Some(&session)));
+        assert!(!toolbar_hint_label(Action::Cancel, Some(&session)).contains("Esc"));
+        assert!(toolbar_hint_label(Action::Ocr, Some(&session)).contains("Esc"));
+        assert!(toolbar_hint_label(Action::Cancel, None).contains("Esc"));
+    }
+
+    #[test]
+    fn redaction_toolbar_stays_single_row_and_renders_cleanly_in_light_and_dark_themes(
+    ) -> Result<()> {
+        let (bmp, _) = Bitmap::new(640, 200)?;
+        let mut memory = MemoryDc::new()?;
+        let target = memory.select(&bmp)?;
+        let font = TooltipFont::for_dpi(96)?;
+        let mut doc = Document::default();
+        doc.tool = Some(Tool::Redact);
+        doc.begin(
+            POINT { x: 40, y: 40 },
+            RECT {
+                left: 0,
+                top: 0,
+                right: 640,
+                bottom: 200,
+            },
+            96,
+        );
+        doc.end(
+            POINT { x: 200, y: 80 },
+            RECT {
+                left: 0,
+                top: 0,
+                right: 640,
+                bottom: 200,
+            },
+        );
+        for resolved in [theme::ResolvedTheme::Light, theme::ResolvedTheme::Dark] {
+            let _theme = theme::ThemeGuard::set(resolved);
+            for lang in [
+                crate::i18n::Language::En,
+                crate::i18n::Language::ZhHans,
+                crate::i18n::Language::ZhHant,
+                crate::i18n::Language::Ja,
+                crate::i18n::Language::Ko,
+            ] {
+                let _lang = crate::i18n::LanguageGuard::set(lang);
+                let toolbar = Toolbar::with_config(
+                    RECT {
+                        left: 40,
+                        top: 20,
+                        right: 560,
+                        bottom: 90,
+                    },
+                    RECT {
+                        left: 0,
+                        top: 0,
+                        right: 640,
+                        bottom: 200,
+                    },
+                    96,
+                    ToolbarConfig {
+                        annotation_options: !doc.is_redaction_active(),
+                        ocr_available: true,
+                        ocr_active: false,
+                    },
+                );
+                assert!(!toolbar
+                    .buttons
+                    .iter()
+                    .any(|(a, _)| matches!(a, Action::Color(_) | Action::Weight(_))));
+                for hover in [None, Some(Action::Redact), Some(Action::Copy)] {
+                    draw_toolbar_state(target.dc(), &toolbar, &font, hover, None, &doc)?;
+                }
+            }
+        }
+        Ok(())
     }
 }

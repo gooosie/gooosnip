@@ -8,6 +8,7 @@ pub(crate) enum Action {
     Arrow,
     Pen,
     Text,
+    Redact,
     Undo,
     Ocr,
     Copy,
@@ -29,6 +30,7 @@ impl Action {
             Self::Arrow => Some(Tool::Arrow),
             Self::Pen => Some(Tool::Pen),
             Self::Text => Some(Tool::Text),
+            Self::Redact => Some(Tool::Redact),
             _ => None,
         }
     }
@@ -41,6 +43,7 @@ impl Action {
             Self::Arrow => i18n::tool_arrow(),
             Self::Pen => i18n::tool_pen(),
             Self::Text => i18n::tool_text(),
+            Self::Redact => i18n::tool_redact(),
             Self::Undo => i18n::tool_undo(),
             Self::Ocr => i18n::tool_ocr(),
             Self::Copy => i18n::tool_copy(),
@@ -113,12 +116,13 @@ impl Toolbar {
         let button_gap = scaled(4);
         let divider_gap = scaled(11);
 
-        let mut row1 = Vec::with_capacity(11);
+        let mut row1 = Vec::with_capacity(12);
         row1.extend_from_slice(&[
             Action::Rectangle,
             Action::Arrow,
             Action::Pen,
             Action::Text,
+            Action::Redact,
             Action::Select,
             Action::Undo,
         ]);
@@ -561,6 +565,7 @@ mod tests {
                 Action::Arrow,
                 Action::Pen,
                 Action::Text,
+                Action::Redact,
                 Action::Select,
                 Action::Undo,
                 Action::Ocr,
