@@ -1,9 +1,14 @@
 //! Opaque replacement of sensitive pixels. Only the synthetic dust moves.
-//! While the user is actively dragging a new redaction (`draft`), a silky
-//! frosted blur previews the covered region; upon release it smoothly fades
-//! into the 100% opaque, boundary-interpolated particle cloud (and exports/OCR
-//! always emit the fully opaque zero-interior-pixel result immediately).
-use super::{CroppedImage, Document, Mark, Tool, POINT, RECT};
+//! Intersecting boxes share a particle field, but remain independent marks.
+//! A live draft previews just the newly covered pixels with a frosted blur.
+//! On release those pixels fade into the union. Exports and OCR always use
+//! the fully opaque union immediately, even during a drag or fade.
+mod shape;
+#[cfg(test)]
+mod tests;
+
+use self::shape::{Edge, Region, Shape};
+use super::{CroppedImage, Document, Mark, PreviewOptions, Tool, POINT, RECT};
 use crate::theme;
 use std::f32::consts::{PI, TAU};
 
@@ -58,6 +63,28 @@ struct Field {
 }
 
 impl Field {
+    fn new(gw: usize, gh: usize, base: Vec<[u8; 3]>, prefer_dark: bool) -> Self {
+        // Gradients repeat many rounded colours. Cache just this field's
+        // palettes during construction, with an exact key check on collisions.
+        let mut cache = [None; 256];
+        let inks = base
+            .iter()
+            .map(|&color| {
+                let [b, g, r] = color;
+                let slot = &mut cache[usize::from(b ^ g.rotate_left(3) ^ r.rotate_left(6))];
+                if let Some((key, inks)) = *slot {
+                    if key == color {
+                        return inks;
+                    }
+                }
+                let inks = stardust_inks(color, prefer_dark);
+                *slot = Some((color, inks));
+                inks
+            })
+            .collect();
+        Self { gw, gh, base, inks }
+    }
+
     #[inline]
     fn cell_index(&self, x: usize, y: usize, w: usize, h: usize) -> usize {
         let gx = if self.gw == w { x } else { x * self.gw / w };
@@ -75,15 +102,15 @@ struct BlurPreview {
 }
 
 impl BlurPreview {
-    fn blend_row(&self, dst: &mut [u8], y: usize, h: usize, particles: u16) {
+    fn blend_row(&self, dst: &mut [u8], x: usize, y: usize, h: usize, particles: u16) {
         let fy = (y * (self.height - 1) * 256) / (h - 1).max(1);
         let first = fy / 256;
         let second = (first + 1).min(self.height - 1);
         let ty = (fy % 256) as u16;
-        let row = |i: usize| &self.pixels[i * self.stride..(i + 1) * self.stride];
+        let len = dst.len();
+        let row = |i: usize| &self.pixels[i * self.stride + 4 * x..][..len];
         let a = row(first);
         let b = row(second);
-        debug_assert_eq!(dst.len(), self.stride);
         if particles == 0 && ty == 0 {
             dst.copy_from_slice(a);
             return;
@@ -95,17 +122,77 @@ impl BlurPreview {
     }
 }
 
-enum Presentation {
-    /// Live drag preview: frosted blur only (never exported).
-    DraftBlur {
-        blur: BlurPreview,
-        overlaps_animated: bool,
-    },
-    /// Newly committed mask transitioning smoothly from frosted blur into
-    /// opaque zero-interior-pixel particles over `FADE_IN_SECONDS`.
-    FadeIn { blur: BlurPreview, start: f32 },
-    /// Steady-state and export mode: 100% opaque particles, zero interior pixels.
-    Opaque,
+/// A preview affects only pixels that this stroke added to the union.
+/// Its position is independent of the bounds of the final particle field.
+struct Transition {
+    region: Region,
+    added: Shape,
+    blur: BlurPreview,
+    start: Option<f32>, // None while the mouse is down
+}
+
+impl Transition {
+    fn paint(&self, pixels: &mut [u8], stride: usize, seconds: f32, animate_only: bool) {
+        let r = self.region.rect;
+        let w = (r.right - r.left) as usize;
+        let h = (r.bottom - r.top) as usize;
+        let rows = &mut pixels[r.top as usize * stride..r.bottom as usize * stride];
+        if let Some(start) = self.start {
+            let t = ((seconds - start) / FADE_IN_SECONDS).clamp(0.0, 1.0);
+            if t >= 1.0 {
+                return;
+            }
+            let particles = ((1.0 - (1.0 - t).powi(3)) * 256.0).round() as u16;
+            for (y, row) in rows.chunks_exact_mut(stride).enumerate() {
+                for span in self.added.row(y) {
+                    let start = (r.left as usize + span.x.start) * 4;
+                    self.blur.blend_row(
+                        &mut row[start..start + span.x.len() * 4],
+                        span.x.start,
+                        y,
+                        h,
+                        particles,
+                    );
+                }
+            }
+        } else if !animate_only {
+            // Draft pixels do not intersect committed particles, so the timer
+            // never needs to blend them a second time.
+            let radius = (7.5 * self.region.scale).min(w.min(h) as f32 * 0.34);
+            let feather = 2.0 * self.region.scale;
+            let edge = radius.max(feather).ceil() as usize;
+            let mut blurred = vec![0; w * 4];
+            for (y, row) in rows.chunks_exact_mut(stride).enumerate() {
+                let row = &mut row[r.left as usize * 4..r.right as usize * 4];
+                let dy = y.min(h - 1 - y) as f32 + 0.5;
+                let spans = self.added.row(y);
+                if spans.is_empty() {
+                    continue;
+                }
+                for span in spans {
+                    let a = span.x.start;
+                    let b = span.x.end;
+                    self.blur.blend_row(&mut blurred[a * 4..b * 4], a, y, h, 0);
+                    let left = if dy < edge as f32 {
+                        b
+                    } else {
+                        edge.clamp(a, b)
+                    };
+                    let right = w.saturating_sub(edge).clamp(left, b);
+                    row[left * 4..right * 4].copy_from_slice(&blurred[left * 4..right * 4]);
+                    for x in (a..left).chain(right..b) {
+                        let amount = edge_amount(x, w, dy, radius, feather);
+                        for c in x * 4..x * 4 + 3 {
+                            row[c] = (row[c] as f32 * (1.0 - amount)
+                                + blurred[c] as f32 * amount
+                                + 0.5) as u8;
+                        }
+                        row[x * 4 + 3] = 255;
+                    }
+                }
+            }
+        }
+    }
 }
 
 struct Mask {
@@ -113,13 +200,16 @@ struct Mask {
     world_origin: POINT,
     scale: f32,
     surface: Surface,
-    presentation: Presentation,
+    shape: Shape,
 }
 
 impl Mask {
     fn background_at(&self, x: usize, y: usize) -> Option<[u8; 3]> {
         let r = self.rect;
         if !(r.left..r.right).contains(&(x as i32)) || !(r.top..r.bottom).contains(&(y as i32)) {
+            return None;
+        }
+        if !self.shape.contains(x - r.left as usize, y - r.top as usize) {
             return None;
         }
         Some(match &self.surface {
@@ -136,15 +226,26 @@ impl Mask {
     }
 }
 
+// Within one frozen crop, even an off-screen box can affect edge sampling.
+// Compare the entire layout, not just the visible component bounds.
+#[derive(PartialEq)]
+struct MaskLayout {
+    protected: Vec<RECT>,
+    regions: Vec<Region>,
+    fallback: [u8; 3],
+}
+
 pub(crate) struct Redactions {
     stride: usize,
+    layout: MaskLayout,
     masks: Vec<Mask>,
+    transitions: Vec<Transition>,
 }
 
 impl Redactions {
     #[cfg(test)]
     pub(crate) fn new(doc: &Document, image: &CroppedImage, origin: POINT) -> Self {
-        Self::new_with_options(doc, image, origin, None, &[], 0.0, false)
+        Self::new_with_backdrop(doc, image, origin, None)
     }
 
     pub(crate) fn new_with_backdrop(
@@ -153,9 +254,19 @@ impl Redactions {
         origin: POINT,
         backdrop: Option<Backdrop<'_>>,
     ) -> Self {
-        Self::new_with_options(doc, image, origin, backdrop, &[], 0.0, false)
+        Self::prepare(
+            doc,
+            image,
+            origin,
+            0.0,
+            PreviewOptions {
+                backdrop,
+                ..Default::default()
+            },
+        )
     }
 
+    #[cfg(test)]
     pub(crate) fn new_with_options(
         doc: &Document,
         image: &CroppedImage,
@@ -165,8 +276,35 @@ impl Redactions {
         seconds: f32,
         allow_blur_preview: bool,
     ) -> Self {
-        let mut masks = Vec::new();
-        let mut mask_meta = Vec::new();
+        Self::prepare(
+            doc,
+            image,
+            origin,
+            seconds,
+            PreviewOptions {
+                backdrop,
+                fades,
+                allow_blur_preview,
+                ..Default::default()
+            },
+        )
+    }
+
+    pub(super) fn prepare(
+        doc: &Document,
+        image: &CroppedImage,
+        origin: POINT,
+        seconds: f32,
+        options: PreviewOptions<'_>,
+    ) -> Self {
+        let PreviewOptions {
+            backdrop,
+            fades,
+            allow_blur_preview,
+            previous,
+        } = options;
+        let mut regions = Vec::new();
+        let mut changes = Vec::new();
         // Sampling can reach beyond the current crop. Keep the original desktop
         // bounds even for masks that are now entirely outside the visible image.
         let mut protected = Vec::new();
@@ -189,7 +327,11 @@ impl Redactions {
                 continue;
             }
             let bounds = mark.visual_bounds();
-            protected.push(bounds);
+            // Preserve the previous background while dragging. Once the
+            // stroke is committed (or on any export), protect its full extent.
+            if !is_draft || !allow_blur_preview {
+                protected.push(bounds);
+            }
             let scale = style.dpi.clamp(96, 768) as f32 / 96.0;
             let rect = RECT {
                 left: (bounds.left - origin.x).max(0),
@@ -207,6 +349,82 @@ impl Redactions {
                     .find(|(i, start)| *i == idx && seconds - *start < FADE_IN_SECONDS)
                     .map(|(_, start)| *start)
             });
+            let mut region = Region {
+                rect,
+                scale,
+                contributes: true,
+            };
+            if allow_blur_preview && (is_draft || fade_start.is_some()) {
+                if let Some(added) = Shape::added(rect, &regions) {
+                    changes.push((region, added, fade_start));
+                } else {
+                    region.contributes = false;
+                }
+                if is_draft {
+                    continue;
+                }
+            } else {
+                region.contributes = !shape::covered_by(rect, &regions);
+            }
+            regions.push(region);
+        }
+
+        let layout = MaskLayout {
+            protected,
+            regions,
+            fallback: fallback_bg(),
+        };
+        // Move only opaque fields across preview revisions. A draft or fade
+        // always gets fresh coverage and blur, even on a cache hit.
+        let masks = match previous {
+            Some(old) if allow_blur_preview && old.layout == layout => old.masks,
+            _ => Self::build_masks(&layout, image, origin, backdrop),
+        };
+        let transitions = changes
+            .into_iter()
+            .map(|(region, added, start)| {
+                let blur = build_blur(image, region.rect, region.scale, &added, &masks);
+                Transition {
+                    region,
+                    added,
+                    start,
+                    blur,
+                }
+            })
+            .collect();
+        Self {
+            stride: image.width as usize * 4,
+            layout,
+            masks,
+            transitions,
+        }
+    }
+
+    fn build_masks(
+        layout: &MaskLayout,
+        image: &CroppedImage,
+        origin: POINT,
+        backdrop: Option<Backdrop<'_>>,
+    ) -> Vec<Mask> {
+        let mut masks = Vec::new();
+        for group in shape::components(layout.regions.clone()) {
+            let rect = shape::bounds(&group);
+            // Use the largest contributing box's DPI for the whole component.
+            let scale = group
+                .iter()
+                .max_by_key(|m| {
+                    let r = m.rect;
+                    (
+                        i64::from(r.right - r.left) * i64::from(r.bottom - r.top),
+                        m.scale.to_bits(),
+                    )
+                })
+                .unwrap()
+                .scale;
+            let mut shape = Shape::union(rect, &group);
+            let edges = shape.outline();
+            let surface = build_surface(image, origin, rect, scale, layout, backdrop, &edges);
+            shape.feather(&edges, scale);
             masks.push(Mask {
                 rect,
                 world_origin: POINT {
@@ -214,60 +432,19 @@ impl Redactions {
                     y: origin.y + rect.top,
                 },
                 scale,
-                surface: Surface::Uniform {
-                    base: [0; 3],
-                    inks: [[0; 3]; 3],
-                },
-                presentation: Presentation::Opaque,
+                surface,
+                shape,
             });
-            mask_meta.push((is_draft, fade_start));
         }
-        // Compute all bounds first. A neighbouring mask may cover our sampling ring.
-        for i in 0..masks.len() {
-            let (is_draft, fade_start) = mask_meta[i];
-            if allow_blur_preview && is_draft {
-                let r = masks[i].rect;
-                let (blur, overlaps_animated) = build_blur(image, r, masks[i].scale, &masks[..i]);
-                masks[i].presentation = Presentation::DraftBlur {
-                    blur,
-                    overlaps_animated,
-                };
-            } else {
-                masks[i].surface = build_surface(
-                    image,
-                    origin,
-                    masks[i].rect,
-                    masks[i].scale,
-                    &protected,
-                    backdrop,
-                );
-                if allow_blur_preview {
-                    if let Some(start) = fade_start {
-                        masks[i].presentation = Presentation::FadeIn {
-                            blur: build_blur(image, masks[i].rect, masks[i].scale, &masks[..i]).0,
-                            start,
-                        };
-                    }
-                }
-            }
-        }
-        Self {
-            stride: image.width as usize * 4,
-            masks,
-        }
+        masks
     }
 
     pub(crate) fn animated_rects(&self) -> impl Iterator<Item = RECT> + '_ {
-        self.masks
-            .iter()
-            .filter(|mask| !matches!(mask.presentation, Presentation::DraftBlur { .. }))
-            .map(|mask| mask.rect)
+        self.masks.iter().map(|m| m.rect)
     }
 
     pub(crate) fn has_animated_particles(&self) -> bool {
-        self.masks
-            .iter()
-            .any(|mask| !matches!(mask.presentation, Presentation::DraftBlur { .. }))
+        !self.masks.is_empty()
     }
 
     /// Send a clean blank area to the recognizer, without any particle noise.
@@ -276,20 +453,21 @@ impl Redactions {
             let r = mask.rect;
             let w = (r.right - r.left) as usize;
             let h = (r.bottom - r.top) as usize;
-            match &mask.surface {
-                Surface::Uniform { base, .. } => {
-                    let bg = [base[0], base[1], base[2], 255];
-                    for row in self.rows(&mut image.pixels, r) {
-                        for pixel in row.chunks_exact_mut(4) {
-                            pixel.copy_from_slice(&bg);
+            for (y, row) in self.rows(&mut image.pixels, r).enumerate() {
+                for span in mask.shape.row(y) {
+                    let data = &mut row[span.x.start * 4..span.x.end * 4];
+                    match &mask.surface {
+                        Surface::Uniform { base, .. } => {
+                            let bg = [base[0], base[1], base[2], 255];
+                            for pixel in data.chunks_exact_mut(4) {
+                                pixel.copy_from_slice(&bg);
+                            }
                         }
-                    }
-                }
-                Surface::Field(field) => {
-                    for (y, row) in self.rows(&mut image.pixels, r).enumerate() {
-                        for (x, pixel) in row.chunks_exact_mut(4).enumerate() {
-                            let b = field.base[field.cell_index(x, y, w, h)];
-                            pixel.copy_from_slice(&[b[0], b[1], b[2], 255]);
+                        Surface::Field(field) => {
+                            for (x, pixel) in data.chunks_exact_mut(4).enumerate() {
+                                let b = field.base[field.cell_index(x + span.x.start, y, w, h)];
+                                pixel.copy_from_slice(&[b[0], b[1], b[2], 255]);
+                            }
                         }
                     }
                 }
@@ -303,14 +481,12 @@ impl Redactions {
             .map(move |row| &mut row[r.left as usize * 4..r.right as usize * 4])
     }
 
-    /// Each committed pass overwrites the entire rectangle, including gaps and
-    /// rounded corners. Never alpha-blend committed particles with source pixels.
+    /// Cover each pixel of the union once, including the particle-free corners.
     pub(crate) fn paint(&self, pixels: &mut [u8], seconds: f32) {
         self.paint_inner(pixels, seconds, false);
     }
 
-    /// Timer tick pass: repaints animated particle masks (and any overlapping draft blur)
-    /// without re-blending static draft blur corners.
+    /// The timer only updates committed particles and active transitions.
     pub(crate) fn animate_paint(&self, pixels: &mut [u8], seconds: f32) {
         self.paint_inner(pixels, seconds, true);
     }
@@ -323,37 +499,6 @@ impl Redactions {
             let r = mask.rect;
             let w = (r.right - r.left) as usize;
             let h = (r.bottom - r.top) as usize;
-            if let Presentation::DraftBlur {
-                blur,
-                overlaps_animated,
-            } = &mask.presentation
-            {
-                if animate_only && !overlaps_animated {
-                    continue;
-                }
-                let radius = (7.5 * mask.scale).min(w.min(h) as f32 * 0.34);
-                let feather = 2.0 * mask.scale;
-                let mut blurred = vec![0; w * 4];
-                for (y, row) in self.rows(pixels, r).enumerate() {
-                    let dy = y.min(h - 1 - y) as f32 + 0.5;
-                    let edge = radius.max(feather).ceil() as usize;
-                    let side = if dy < edge as f32 { w } else { edge.min(w) };
-                    blur.blend_row(&mut blurred, y, h, 0);
-                    let right = w.saturating_sub(side).max(side);
-                    row[side * 4..right * 4].copy_from_slice(&blurred[side * 4..right * 4]);
-                    for x in (0..side).chain(right..w) {
-                        let amt = edge_amount(x, w, dy, radius, feather);
-                        let start = x * 4;
-                        for c in start..start + 3 {
-                            row[c] =
-                                (row[c] as f32 * (1.0 - amt) + blurred[c] as f32 * amt + 0.5) as u8;
-                        }
-                        row[start + 3] = 255;
-                    }
-                }
-                continue;
-            }
-
             let local;
             let (dust, offset_x, offset_y) = if mask.use_tile(w, h) {
                 let tile = tiles
@@ -366,7 +511,10 @@ impl Redactions {
                 local = mask.dust_field(w, h, seconds, false);
                 (&local, 0, 0)
             };
-            mask.paint_particles(pixels, self.stride, seconds, dust, (offset_x, offset_y));
+            mask.paint_particles(pixels, self.stride, dust, (offset_x, offset_y));
+        }
+        for transition in &self.transitions {
+            transition.paint(pixels, self.stride, seconds, animate_only);
         }
     }
 }
@@ -376,7 +524,6 @@ impl Mask {
         &self,
         pixels: &mut [u8],
         stride: usize,
-        seconds: f32,
         dust: &DustField,
         (offset_x, offset_y): (usize, usize),
     ) {
@@ -384,27 +531,7 @@ impl Mask {
         let w = (r.right - r.left) as usize;
         let h = (r.bottom - r.top) as usize;
         let radius = (7.5 * self.scale).min(w.min(h) as f32 * 0.34);
-        let (fade_blur, reveal) = match &self.presentation {
-            Presentation::FadeIn { blur, start } => {
-                let progress = ((seconds - *start) / FADE_IN_SECONDS).clamp(0.0, 1.0);
-                if progress < 1.0 {
-                    // Cubic ease-out: particles crystallize quickly, settle softly.
-                    let eased = 1.0 - (1.0 - progress).powi(3);
-                    (Some(blur), eased)
-                } else {
-                    (None, 1.0)
-                }
-            }
-            _ => (None, 1.0),
-        };
-
         let feather = 3.2 * self.scale;
-        let dust_gain = if fade_blur.is_some() {
-            0.25 + 0.75 * reveal
-        } else {
-            1.0
-        };
-
         // The interior of a flat, opaque mask repeats exactly. Shade at
         // most one period in each direction, then copy already opaque BGRA.
         // Never copy the feathered edges into the interior or across masks.
@@ -420,7 +547,7 @@ impl Mask {
                 let start = local_y * stride + r.left as usize * 4;
                 let end = start + w * 4;
                 let inner_row = y >= edge && y + edge < h;
-                if repeat && inner_row && y >= edge + dust.height {
+                if repeat && self.shape.rectangular() && inner_row && y >= edge + dust.height {
                     let step = dust.height * stride;
                     pixels.copy_within(start - step..end - step, start);
                     continue;
@@ -433,7 +560,7 @@ impl Mask {
                     Surface::Field(f) => y * f.gh / h * f.gw,
                     Surface::Uniform { .. } => 0,
                 };
-                let shade = |part: &mut [u8], from: usize| {
+                let shade = |part: &mut [u8], from: usize, gain: &[u8]| {
                     let mut tx = (offset_x + from) % dust.stride;
                     for (i, pixel) in part.chunks_exact_mut(4).enumerate() {
                         let x = from + i;
@@ -449,42 +576,51 @@ impl Mask {
                                 (f.base[cell], f.inks[cell])
                             }
                         };
-                        let interior = inner_row && x >= edge && x + edge < w;
-                        let lvs = if interior && fade_blur.is_none() {
+                        let lvs = if !gain.is_empty() {
+                            let g = gain[i];
+                            if g == 255 {
+                                raw
+                            } else {
+                                raw.map(|v| (u16::from(v) * u16::from(g) / 255) as u8)
+                            }
+                        } else if inner_row && x >= edge && x + edge < w {
                             raw
                         } else {
-                            let factor = if interior {
-                                dust_gain
-                            } else {
-                                dust_gain * edge_amount(x, w, dy, radius, feather)
-                            };
+                            let factor = edge_amount(x, w, dy, radius, feather);
                             raw.map(|v| (v as f32 * factor) as u8)
                         };
                         let color = blend3(base, inks, lvs);
                         pixel.copy_from_slice(&[color[0], color[1], color[2], 255]);
                     }
                 };
-                if repeat && w > edge * 2 + dust.stride {
-                    let first_end = edge + dust.stride;
-                    shade(&mut row[..first_end * 4], 0);
-                    let right = w - edge;
-                    let mut filled = first_end;
-                    while filled < right {
-                        let count = (filled - edge).min(right - filled);
-                        row.copy_within(edge * 4..(edge + count) * 4, filled * 4);
-                        filled += count;
+                for span in self.shape.row(y) {
+                    let from = span.x.start;
+                    let len = span.x.len();
+                    let part = &mut row[from * 4..span.x.end * 4];
+                    let gain = &span.gain;
+                    // A notch in the outline can feather the middle of a
+                    // span. Only tile across a truly uniform interior.
+                    if repeat
+                        && len > edge * 2 + dust.stride
+                        && (gain.is_empty() || gain[edge..len - edge].iter().all(|&g| g == 255))
+                    {
+                        let first_end = edge + dust.stride;
+                        shade(&mut part[..first_end * 4], from, gain);
+                        let right = len - edge;
+                        let mut filled = first_end;
+                        while filled < right {
+                            let count = (filled - edge).min(right - filled);
+                            part.copy_within(edge * 4..(edge + count) * 4, filled * 4);
+                            filled += count;
+                        }
+                        shade(
+                            &mut part[right * 4..],
+                            from + right,
+                            gain.get(right..).unwrap_or_default(),
+                        );
+                    } else {
+                        shade(part, from, gain);
                     }
-                    shade(&mut row[right * 4..], right);
-                } else {
-                    shade(row, 0);
-                }
-            }
-            // Apply the transition only after all repeated rows are opaque.
-            if let Some(blur) = fade_blur {
-                let particles = (reveal * 256.0).round() as u16;
-                for (i, row) in pixels.chunks_exact_mut(stride).enumerate() {
-                    let dst = &mut row[r.left as usize * 4..r.right as usize * 4];
-                    blur.blend_row(dst, first_y + i, h, particles);
                 }
             }
         };
@@ -528,19 +664,14 @@ fn build_blur(
     image: &CroppedImage,
     rect: RECT,
     scale: f32,
-    previous: &[Mask],
-) -> (BlurPreview, bool) {
-    // Replace covered samples *before* filtering so even the blur halo cannot
-    // reproduce the original content of an earlier redaction.
-    let covered: Vec<_> = previous
+    added: &Shape,
+    masks: &[Mask],
+) -> BlurPreview {
+    // Only read pixels in newly covered spans. Reuse the synthetic background
+    // for fully covered cells before filtering, never the old source pixels.
+    let previous: Vec<_> = masks
         .iter()
-        .rev()
-        .filter(|m| {
-            m.rect.left < rect.right
-                && m.rect.right > rect.left
-                && m.rect.top < rect.bottom
-                && m.rect.bottom > rect.top
-        })
+        .filter(|m| !added.rectangular() && shape::intersects(m.rect, rect))
         .collect();
     let w = (rect.right - rect.left) as usize;
     let h = (rect.bottom - rect.top) as usize;
@@ -549,38 +680,46 @@ fn build_blur(
     let mut cur = vec![[0.0f32; 3]; bw * bh];
     let mut tmp = vec![[0.0f32; 3]; bw * bh];
     let stride = image.width as usize * 4;
+    let mut sums = vec![[0u32; 4]; bw];
+    let bounds: Vec<_> = (0..=bw).map(|i| i * w / bw).collect();
     for by in 0..bh {
-        let y0 = rect.top as usize + by * h / bh;
-        let y1 = (rect.top as usize + (by + 1) * h / bh)
-            .max(y0 + 1)
-            .min(rect.bottom as usize);
-        for bx in 0..bw {
-            let x0 = rect.left as usize + bx * w / bw;
-            let x1 = (rect.left as usize + (bx + 1) * w / bw)
-                .max(x0 + 1)
-                .min(rect.right as usize);
-            let mut sum = [0u32; 3];
-            let mut cnt = 0u32;
-            for sy in y0..y1 {
-                let row = &image.pixels[sy * stride..];
-                for sx in x0..x1 {
-                    let off = sx * 4;
-                    let pixel = covered
-                        .iter()
-                        .find_map(|m| m.background_at(sx, sy))
-                        .unwrap_or_else(|| [row[off], row[off + 1], row[off + 2]]);
-                    sum[0] += u32::from(pixel[0]);
-                    sum[1] += u32::from(pixel[1]);
-                    sum[2] += u32::from(pixel[2]);
-                    cnt += 1;
+        let y0 = by * h / bh;
+        let y1 = (by + 1) * h / bh;
+        sums.fill([0; 4]);
+        for y in y0..y1 {
+            let offset = (rect.top as usize + y) * stride + rect.left as usize * 4;
+            let row = &image.pixels[offset..offset + w * 4];
+            for span in added.row(y) {
+                // Invert floor(i * w / bw) once per run, including uneven bins.
+                let mut x = span.x.start;
+                let mut bx = ((x + 1) * bw - 1) / w;
+                while x < span.x.end {
+                    let end = span.x.end.min(bounds[bx + 1]);
+                    let sum = &mut sums[bx];
+                    for p in row[x * 4..end * 4].chunks_exact(4) {
+                        sum[0] += u32::from(p[0]);
+                        sum[1] += u32::from(p[1]);
+                        sum[2] += u32::from(p[2]);
+                    }
+                    sum[3] += (end - x) as u32;
+                    x = end;
+                    bx += 1;
                 }
             }
-            let inv = 1.0 / cnt.max(1) as f32;
-            cur[by * bw + bx] = [
-                sum[0] as f32 * inv,
-                sum[1] as f32 * inv,
-                sum[2] as f32 * inv,
-            ];
+        }
+        for (bx, &[b, g, r, count]) in sums.iter().enumerate() {
+            cur[by * bw + bx] = if count == 0 {
+                let sx = rect.left as usize + (bounds[bx] + bounds[bx + 1]) / 2;
+                let sy = rect.top as usize + (y0 + y1) / 2;
+                previous
+                    .iter()
+                    .find_map(|m| m.background_at(sx, sy))
+                    .unwrap_or_else(fallback_bg)
+                    .map(f32::from)
+            } else {
+                let inv = 1.0 / count as f32;
+                [b, g, r].map(|v| v as f32 * inv)
+            };
         }
     }
 
@@ -652,14 +791,11 @@ fn build_blur(
             pixels.push(255);
         }
     }
-    (
-        BlurPreview {
-            stride: w * 4,
-            height: bh,
-            pixels,
-        },
-        !covered.is_empty(),
-    )
+    BlurPreview {
+        stride: w * 4,
+        height: bh,
+        pixels,
+    }
 }
 
 struct DustField {
@@ -755,13 +891,81 @@ fn fallback_bg() -> [u8; 3] {
     [s.b, s.g, s.r]
 }
 
+struct BoundarySample {
+    x: f32,
+    y: f32,
+    color: [u8; 3],
+    normal: (i32, i32),
+}
+
+fn ramp(value: f32, low: f32, high: f32) -> f32 {
+    let t = ((value - low) / (high - low)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+// The underlying colours vary slowly. Evaluate the expensive distance
+// weights on a small lattice, then interpolate at the normal field resolution.
+fn contour_field(
+    contour: &[BoundarySample],
+    (w, h): (usize, usize),
+    (gw, gh): (usize, usize),
+    soft: f32,
+) -> Vec<[u8; 3]> {
+    let nx = gw.min(32);
+    let ny = gh.min(32);
+    let mut samples = Vec::with_capacity(nx * ny);
+    let position = |i, n: usize, grid, size| {
+        let cell = i as f32 * (grid - 1) as f32 / (n - 1).max(1) as f32;
+        (cell + 0.5) * size as f32 / grid as f32
+    };
+    for iy in 0..ny {
+        let y = position(iy, ny, gh, h);
+        for ix in 0..nx {
+            let x = position(ix, nx, gw, w);
+            let mut sum = [0.0; 3];
+            let mut total = 0.0;
+            for sample in contour {
+                let dx = sample.x - x;
+                let dy = sample.y - y;
+                let d2 = dx * dx + dy * dy + soft * soft;
+                let weight = 1.0 / (d2 * d2);
+                total += weight;
+                for (acc, channel) in sum.iter_mut().zip(sample.color) {
+                    *acc += f32::from(channel) * weight;
+                }
+            }
+            samples.push(sum.map(|v| v / total));
+        }
+    }
+    let axis = |i, n: usize, grid: usize| {
+        let t = i as f32 * (n - 1) as f32 / (grid - 1).max(1) as f32;
+        let lo = t as usize;
+        (lo, (lo + 1).min(n - 1), t - lo as f32)
+    };
+    let columns: Vec<_> = (0..gw).map(|x| axis(x, nx, gw)).collect();
+    let mut base = Vec::with_capacity(gw * gh);
+    for y in 0..gh {
+        let (top, bottom, ty) = axis(y, ny, gh);
+        for &(left, right, tx) in &columns {
+            base.push(std::array::from_fn(|c| {
+                let row = |iy: usize| {
+                    samples[iy * nx + left][c] * (1.0 - tx) + samples[iy * nx + right][c] * tx
+                };
+                (row(top) * (1.0 - ty) + row(bottom) * ty).round() as u8
+            }));
+        }
+    }
+    base
+}
+
 fn build_surface(
     image: &CroppedImage,
     origin: POINT,
     rect: RECT,
     scale: f32,
-    protected: &[RECT],
+    layout: &MaskLayout,
     backdrop: Option<Backdrop<'_>>,
+    edges: &[Edge],
 ) -> Surface {
     let w = (rect.right - rect.left) as usize;
     let h = (rect.bottom - rect.top) as usize;
@@ -773,7 +977,8 @@ fn build_surface(
     let read_pixel = |x: i32, y: i32| -> Option<[u8; 3]> {
         let sx = origin.x + x;
         let sy = origin.y + y;
-        if protected
+        if layout
+            .protected
             .iter()
             .any(|r| sx >= r.left && sx < r.right && sy >= r.top && sy < r.bottom)
         {
@@ -813,25 +1018,53 @@ fn build_surface(
         Some(robust_mode(&samples[..count]))
     };
 
-    let raw_top: Vec<Option<[u8; 3]>> = (0..gw)
+    // For irregular unions sample the real boundary (including holes).
+    // Space samples by arc length to bound work independently of box count.
+    let mut contour = Vec::new();
+    let perimeter: usize = edges.iter().map(|e| e.along.len()).sum();
+    let step = perimeter.div_ceil(256).max(1);
+    let mut offset = step / 2;
+    for e in edges {
+        while offset < e.along.len() {
+            let along = e.along.start + offset;
+            let (x, y, dx, dy) = if e.vertical {
+                (e.fixed, along, e.normal, 0)
+            } else {
+                (along, e.fixed, 0, e.normal)
+            };
+            if let Some(p) = read_band(rect.left + x as i32, rect.top + y as i32, dx, dy) {
+                contour.push(BoundarySample {
+                    x: x as f32 + 0.5,
+                    y: y as f32 + 0.5,
+                    color: p,
+                    normal: (dx, dy),
+                });
+            }
+            offset += step;
+        }
+        offset -= e.along.len();
+    }
+
+    let (cols, rows) = if edges.is_empty() { (gw, gh) } else { (0, 0) };
+    let raw_top: Vec<Option<[u8; 3]>> = (0..cols)
         .map(|gx| {
             let x = rect.left + ((gx * w + w / 2) / gw).min(w - 1) as i32;
             read_band(x, rect.top, 0, -1)
         })
         .collect();
-    let raw_bot: Vec<Option<[u8; 3]>> = (0..gw)
+    let raw_bot: Vec<Option<[u8; 3]>> = (0..cols)
         .map(|gx| {
             let x = rect.left + ((gx * w + w / 2) / gw).min(w - 1) as i32;
             read_band(x, rect.bottom - 1, 0, 1)
         })
         .collect();
-    let raw_lft: Vec<Option<[u8; 3]>> = (0..gh)
+    let raw_lft: Vec<Option<[u8; 3]>> = (0..rows)
         .map(|gy| {
             let y = rect.top + ((gy * h + h / 2) / gh).min(h - 1) as i32;
             read_band(rect.left, y, -1, 0)
         })
         .collect();
-    let raw_rgt: Vec<Option<[u8; 3]>> = (0..gh)
+    let raw_rgt: Vec<Option<[u8; 3]>> = (0..rows)
         .map(|gy| {
             let y = rect.top + ((gy * h + h / 2) / gh).min(h - 1) as i32;
             read_band(rect.right - 1, y, 1, 0)
@@ -840,7 +1073,7 @@ fn build_surface(
 
     // Build perimeter consensus weighted by physical edge span so a tiny red/yellow
     // icon or avatar on one short side cannot overpower a clean surrounding page.
-    let mut all_pixels: Vec<[u8; 3]> = Vec::new();
+    let mut all_pixels: Vec<_> = contour.iter().map(|s| s.color).collect();
     let h_weight = (w / gw).max(1);
     let v_weight = (h / gh).max(1);
     for (raw, weight) in [
@@ -856,7 +1089,7 @@ fn build_surface(
         }
     }
     if all_pixels.is_empty() {
-        let base = fallback_bg();
+        let base = layout.fallback;
         let prefer_dark = (luma_u32(base) as f32 / 256.0) < 128.0;
         return Surface::Uniform {
             base,
@@ -891,32 +1124,78 @@ fn build_surface(
     let perimeter_luma = luma_u32(consensus) as f32 / 256.0;
     let prefer_dark = perimeter_luma < 128.0;
 
-    // If >= 72% of the surrounding perimeter agrees with the consensus background,
-    // treat the mask as uniform so an isolated red/yellow badge, icon, avatar, or
-    // ClearType fringe next to one edge never bleeds false colour into the mask.
-    if inlier_count * 100 >= all_pixels.len() * 72 {
+    // A sidebar persists on opposing edges, unlike an isolated badge. Ease
+    // between flat and varied backgrounds rather than swapping algorithms
+    // when a single pixel changes the proportion of the dominant colour.
+    let share = inlier_count as f32 / all_pixels.len() as f32;
+    let mut sides = [0usize; 4];
+    if share > 0.5 && inlier_count < all_pixels.len() {
+        let contrasting =
+            |p| chroma(p) <= 64 && luma_u32(p).abs_diff(luma_u32(consensus)) >= 48 * 256;
+        for (count, edge) in sides
+            .iter_mut()
+            .zip([&raw_top, &raw_bot, &raw_lft, &raw_rgt])
+        {
+            *count = edge.iter().flatten().filter(|&&p| contrasting(p)).count();
+        }
+        for sample in &contour {
+            let side = match sample.normal {
+                (0, -1) => 0,
+                (0, 1) => 1,
+                (-1, 0) => 2,
+                _ => 3,
+            };
+            sides[side] += usize::from(contrasting(sample.color));
+        }
+    }
+    let opposing = sides[0].min(sides[1]).max(sides[2].min(sides[3]));
+    let split = ramp(opposing as f32, 1.0, 5.0) * ramp(share, 0.50, 0.68);
+    let flat = ramp(share, 0.62, 0.78) * (1.0 - split);
+    if flat == 1.0 {
         return Surface::Uniform {
             base: consensus,
             inks: stardust_inks(consensus, prefer_dark),
         };
     }
+    let finish = |mut base: Vec<[u8; 3]>| {
+        if flat > 0.0 {
+            for p in &mut base {
+                *p = lerp_bgr(*p, consensus, flat);
+            }
+        }
+        Surface::Field(Field::new(gw, gh, base, prefer_dark))
+    };
 
     let chromatic_count = all_pixels.iter().filter(|&&p| chroma(p) > 42).count();
     let mostly_neutral = chromatic_count * 100 < all_pixels.len() * 22;
 
-    let top = sanitize_edge(&raw_top, consensus, mostly_neutral);
-    let bot = sanitize_edge(&raw_bot, consensus, mostly_neutral);
-    let lft = sanitize_edge(&raw_lft, consensus, mostly_neutral);
-    let rgt = sanitize_edge(&raw_rgt, consensus, mostly_neutral);
+    if !contour.is_empty() {
+        // Blend nearby exterior colours into one low-frequency field. No
+        // original pixels from inside any redaction enter this calculation.
+        for sample in &mut contour {
+            let p = &mut sample.color;
+            if mostly_neutral && chroma(*p) > 48 {
+                *p = lerp_bgr(*p, consensus, 0.875);
+            }
+        }
+        let soft = (8.0 * scale).max(w.min(h) as f32 * 0.08);
+        return finish(contour_field(&contour, (w, h), (gw, gh), soft));
+    }
+
+    // Rectangles only need four filtered side lookups per cell, even on a
+    // high-contrast split. Narrow the filter to retain the smaller side.
+    let top = sanitize_edge(&raw_top, consensus, mostly_neutral, split);
+    let bot = sanitize_edge(&raw_bot, consensus, mostly_neutral, split);
+    let lft = sanitize_edge(&raw_lft, consensus, mostly_neutral, split);
+    let rgt = sanitize_edge(&raw_rgt, consensus, mostly_neutral, split);
 
     // Calm, low-frequency boundary interpolation: outer rims stay seamless while
     // the interior gently relaxes toward the perimeter anchor so busy photos never
     // create a "blurred silhouette" optical illusion.
     let mut base = vec![[0u8; 3]; gw * gh];
-    let mut inks = vec![[[0u8; 3]; 3]; gw * gh];
     let scale_x = w as f32 / gw as f32;
     let scale_y = h as f32 / gh as f32;
-    let soft = (16.0 * scale).max(w.min(h) as f32 * 0.28);
+    let soft = (16.0 * scale).max(w.min(h) as f32 * 0.28) * (1.0 - split * 0.65);
     let calm_anchor = lerp_bgr(consensus, perimeter_mean, 0.55);
     let half_w = (w as f32 * 0.5).max(1.0);
     let half_h = (h as f32 * 0.5).max(1.0);
@@ -956,19 +1235,17 @@ fn build_surface(
             let w_sum = w_top + w_bot + w_lft + w_rgt;
             let nx = x.min(w as f32 - x) / half_w;
             let interior = (nx.min(ny) * 1.4).clamp(0.0, 1.0);
-            let pull = interior * interior * (3.0 - 2.0 * interior) * 0.42;
+            let pull = interior * interior * (3.0 - 2.0 * interior) * 0.42 * (1.0 - split);
             let b: [u8; 3] = std::array::from_fn(|c| {
                 let edge_v =
                     (w_top * tp[c] + w_bot * bp[c] + w_lft * lp[c] + w_rgt * rp[c]) / w_sum;
                 let v = edge_v * (1.0 - pull) + f32::from(calm_anchor[c]) * pull;
                 v.round().clamp(0.0, 255.0) as u8
             });
-            let idx = gy * gw + gx;
-            base[idx] = b;
-            inks[idx] = stardust_inks(b, prefer_dark);
+            base[gy * gw + gx] = b;
         }
     }
-    Surface::Field(Field { gw, gh, base, inks })
+    finish(base)
 }
 
 /// Fill any gaps masked by neighbouring redactions, then apply a 1D robust
@@ -978,6 +1255,7 @@ fn sanitize_edge(
     raw: &[Option<[u8; 3]>],
     consensus: [u8; 3],
     mostly_neutral: bool,
+    split: f32,
 ) -> Option<Vec<[f32; 3]>> {
     let n = raw.len();
     if !raw.iter().any(Option::is_some) {
@@ -1027,7 +1305,9 @@ fn sanitize_edge(
 
     // Two-pass broad box smooth keeps gradients silky while eliminating sharp
     // exterior edge contrast that could project fake silhouettes inward.
-    let smooth_r = (n / 3).clamp(4, 24).min(n.saturating_sub(1));
+    let broad = (n / 3).clamp(4, 24);
+    let narrow = (n / 16).clamp(2, 8);
+    let smooth_r = (broad - ((broad - narrow) as f32 * split).round() as usize).min(n - 1);
     let mut cur = med;
     let mut next = vec![[0.0f32; 3]; n];
     for _ in 0..2 {
@@ -1055,11 +1335,10 @@ fn chroma(p: [u8; 3]) -> u8 {
 
 #[inline]
 fn lerp_bgr(a: [u8; 3], b: [u8; 3], t: f32) -> [u8; 3] {
-    std::array::from_fn(|c| {
-        (f32::from(a[c]) + (f32::from(b[c]) - f32::from(a[c])) * t)
-            .round()
-            .clamp(0.0, 255.0) as u8
-    })
+    // Interpolation stays in the byte range, so rounding only needs a
+    // half-unit offset before truncation.
+    debug_assert!((0.0..=1.0).contains(&t));
+    std::array::from_fn(|c| (f32::from(a[c]) + (f32::from(b[c]) - f32::from(a[c])) * t + 0.5) as u8)
 }
 
 /// Derive a 3-tone harmonious stardust palette purely from the local outer
@@ -1068,62 +1347,30 @@ fn lerp_bgr(a: [u8; 3], b: [u8; 3], t: f32) -> [u8; 3] {
 /// - `[1]`: frosted mid-depth dust layer
 /// - `[2]`: delicate highlight / shimmer glint
 fn stardust_inks(base: [u8; 3], prefer_dark: bool) -> [[u8; 3]; 3] {
-    let c0 = adaptive_ink_with_bias(base, prefer_dark);
-    let [b, g, r] = base.map(f32::from);
-    let luma = 0.114 * b + 0.587 * g + 0.299 * r;
-    let threshold = if prefer_dark { 156.0 } else { 104.0 };
-    let ch = chroma(base);
-    if luma < threshold {
-        if ch < 24 {
-            [c0, [232, 186, 152], [255, 251, 246]]
-        } else {
-            [c0, lerp_bgr(base, c0, 0.64), [255, 252, 248]]
-        }
-    } else if ch < 24 {
-        [[94, 74, 60], [162, 134, 114], [134, 88, 76]]
-    } else {
-        [
-            c0,
-            lerp_bgr(base, c0, 0.60),
-            lerp_bgr(base, [255, 253, 250], 0.72),
-        ]
-    }
-}
-
-fn adaptive_ink_with_bias(base: [u8; 3], prefer_dark: bool) -> [u8; 3] {
-    let [b, g, r] = base.map(f32::from);
-    let luma = 0.114 * b + 0.587 * g + 0.299 * r;
-    // Hysteresis band around mid-gray keeps particle polarity cohesive across subtle
-    // shading while still flipping cleanly across genuinely dark-vs-light regions.
-    let threshold = if prefer_dark { 156.0 } else { 104.0 };
-    if luma < threshold {
-        let lift = 0.80;
-        [
-            (b + (255.0 - b) * lift).round().clamp(0.0, 255.0) as u8,
-            (g + (251.0 - g) * lift).round().clamp(0.0, 255.0) as u8,
-            (r + (247.0 - r) * lift).round().clamp(0.0, 255.0) as u8,
-        ]
-    } else {
-        let max_c = r.max(g).max(b);
-        let min_c = r.min(g).min(b);
-        let sat = if max_c > 1.0 {
-            (max_c - min_c) / max_c
-        } else {
-            0.0
-        };
-        if sat < 0.08 {
-            // Neutral light surfaces get a crisp cool slate rather than harsh black.
-            [94, 74, 60]
-        } else {
-            // Coloured light surfaces deepen while preserving their natural hue.
-            let darken = 0.32;
-            [
-                (b * darken).round().clamp(0.0, 255.0) as u8,
-                (g * darken).round().clamp(0.0, 255.0) as u8,
-                (r * darken).round().clamp(0.0, 255.0) as u8,
-            ]
-        }
-    }
+    let luma = luma_u32(base) as f32 / 256.0;
+    // Chroma controls how much local colour enters the inks. The two
+    // ends of this ramp retain the slate and tinted palettes respectively.
+    let chroma_weight = ramp(chroma(base) as f32, 4.0, 64.0);
+    let dark = base.map(|v| (f32::from(v) * 0.32 + 0.5) as u8);
+    let light = lerp_bgr(base, [255, 251, 247], 0.80);
+    let neutral = lerp_bgr([44, 41, 39], [94, 74, 60], ramp(luma, 165.0, 248.0));
+    let shadow = lerp_bgr(neutral, dark, chroma_weight);
+    let mid_light = lerp_bgr([232, 197, 173], lerp_bgr(base, light, 0.75), chroma_weight);
+    let mid_dark = lerp_bgr([162, 134, 114], lerp_bgr(base, dark, 0.60), chroma_weight);
+    let gleam = lerp_bgr(
+        [134, 88, 76],
+        lerp_bgr(base, [255, 253, 250], 0.72),
+        chroma_weight,
+    );
+    // Stagger the three brightness ramps so the midtones retain contrasting
+    // grains even while the primary ink changes from light to dark. Do this
+    // when building the colour field, outside the animation loop.
+    let bias = if prefer_dark { 8.0 } else { -8.0 };
+    [
+        lerp_bgr(light, shadow, ramp(luma - bias, 45.0, 151.0)),
+        lerp_bgr(mid_light, mid_dark, ramp(luma - bias, 136.0, 224.0)),
+        lerp_bgr([255, 251, 246], gleam, ramp(luma - bias, 172.0, 245.0)),
+    ]
 }
 
 #[inline]

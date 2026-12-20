@@ -241,11 +241,13 @@ fn clamp(point: POINT, clip: RECT) -> POINT {
 
 /// GDI+ is part of Windows. Every drawing object is destroyed before shutdown.
 pub(crate) struct Renderer(usize);
-#[derive(Clone, Copy, Default)]
+#[derive(Default)]
 pub(crate) struct PreviewOptions<'a> {
     pub(crate) backdrop: Option<Backdrop<'a>>,
     pub(crate) fades: &'a [(usize, f32)],
     pub(crate) allow_blur_preview: bool,
+    /// Only from the same crop of the same frozen capture.
+    pub(crate) previous: Option<Redactions>,
 }
 
 impl Renderer {
@@ -305,8 +307,7 @@ impl Renderer {
             ocr,
             PreviewOptions {
                 backdrop,
-                fades: &[],
-                allow_blur_preview: false,
+                ..Default::default()
             },
         )
     }
@@ -324,15 +325,7 @@ impl Renderer {
         {
             return Err(Error::new(E_INVALIDARG, "Invalid annotation image"));
         }
-        let masks = Redactions::new_with_options(
-            document,
-            image,
-            origin,
-            options.backdrop,
-            options.fades,
-            seconds,
-            options.allow_blur_preview,
-        );
+        let masks = Redactions::prepare(document, image, origin, seconds, options);
         let mut ink = document
             .marks
             .iter()

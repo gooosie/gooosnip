@@ -756,6 +756,7 @@ unsafe fn handle_message(
                     _ => (0, step),
                 };
                 if state.annotations.borrow_mut().nudge_selected(dx, dy, rect) {
+                    state.redaction_fades.borrow_mut().clear();
                     let _ = InvalidateRect(hwnd, None, false);
                 }
             }
@@ -1103,6 +1104,14 @@ fn draw_annotations(dc: HDC, state: &State, rect: RECT) -> Result<()> {
             list.clone()
         };
         let mut image = state.screen.crop(rect)?;
+        // A surface belongs to this frozen screen. The background samples
+        // are reusable only while the crop and committed masks stay put.
+        let previous = state
+            .annotation_surface
+            .borrow_mut()
+            .take()
+            .filter(|s| !inline && !s.inline && s.rect == rect)
+            .map(|s| s.masks);
         let masks = state.renderer.render_preview(
             &mut image,
             POINT {
@@ -1116,6 +1125,7 @@ fn draw_annotations(dc: HDC, state: &State, rect: RECT) -> Result<()> {
                 backdrop: Some(screen_backdrop(&state.screen)),
                 fades: &fades,
                 allow_blur_preview: !inline,
+                previous,
             },
         )?;
         let (bitmap, bits) = Bitmap::new(image.width, image.height)?;
@@ -1214,6 +1224,9 @@ fn draw_object_selection(dc: HDC, state: &State, clip: RECT) -> Result<()> {
 }
 
 fn begin_object_edit(hwnd: HWND, state: &State, hit: ObjectHit, point: POINT) {
+    // A creation fade belongs to the original stroke, never to a later
+    // move or resize that changes which pixels overlap.
+    state.redaction_fades.borrow_mut().clear();
     state.annotations.borrow_mut().begin_transform(hit, point);
     unsafe {
         SetCapture(hwnd);
