@@ -13,6 +13,7 @@ English | [简体中文](README.zh-CN.md)
 ## Features
 
 - **Instant Capture & Window Snapping** — Press `Alt+F1` (or click the tray icon) to freeze the screen. Click to snap to any window, or drag freely to select a custom area. Supports multi-monitor setups and high-DPI displays.
+- **Precision Color Picking** — The crosshair switches between black and white with the background. A pixel magnifier with HEX and RGB values appears while positioning or resizing a capture; press `C` to copy `#RRGGBB` and exit.
 - **Clean Annotations** — Draw rectangles, arrows, freehand strokes, and crisp text directly on your capture. Every mark can be selected, moved, resized, re-edited, or undone (`Ctrl+Z`).
 - **Privacy Redaction** — Press `M` and drag to cover sensitive content with opaque, background-matched particles. Hidden areas stay completely covered when copying, saving, pinning, or running OCR.
 - **Inline Offline OCR** — Press `O` (or click the OCR icon) to recognize text right inside the capture frame—no pop-up window needed. Drag to select characters, double-click a line, or copy everything and paste immediately (`Ctrl+V`). Works completely offline.
@@ -33,6 +34,7 @@ Launch `gooosnip.exe` and it will sit in the Windows system tray. Right-click th
 | --- | --- |
 | Start capture | `Alt+F1` (default) or left-click tray icon |
 | Snap window / Free select | Click a window / Drag any region |
+| Copy color (`#RRGGBB`) & exit | `C` (while magnifier is shown) |
 | Rectangle / Arrow / Pen / Text / Select | `R` / `A` / `P` / `T` / `V` |
 | Redact | Press `M` and drag; move or resize the mask afterward |
 | Undo / Delete selected mark | `Ctrl+Z` / `Delete` |

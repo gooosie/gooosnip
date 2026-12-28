@@ -78,6 +78,45 @@ impl Selection {
         }
     }
 
+    pub(crate) fn loupe_anchor(&self, point: POINT) -> Option<POINT> {
+        let clamp_x = |x: i32| x.clamp(0, (self.width - 1).max(0));
+        let clamp_y = |y: i32| y.clamp(0, (self.height - 1).max(0));
+        match self.drag {
+            Some(drag) => {
+                if drag.hit == Hit::Move {
+                    return None;
+                }
+                if drag.hit == Hit::Draw {
+                    return Some(POINT {
+                        x: clamp_x(point.x),
+                        y: clamp_y(point.y),
+                    });
+                }
+                let rect = self.rect?;
+                let x = match drag.hit {
+                    Hit::Left | Hit::TopLeft | Hit::BottomLeft => rect.left,
+                    Hit::Right | Hit::TopRight | Hit::BottomRight => rect.right - 1,
+                    Hit::Top | Hit::Bottom => point.x.clamp(rect.left, rect.right - 1),
+                    Hit::Draw | Hit::Move => unreachable!(),
+                };
+                let y = match drag.hit {
+                    Hit::Top | Hit::TopLeft | Hit::TopRight => rect.top,
+                    Hit::Bottom | Hit::BottomLeft | Hit::BottomRight => rect.bottom - 1,
+                    Hit::Left | Hit::Right => point.y.clamp(rect.top, rect.bottom - 1),
+                    Hit::Draw | Hit::Move => unreachable!(),
+                };
+                Some(POINT {
+                    x: clamp_x(x),
+                    y: clamp_y(y),
+                })
+            }
+            None => self.confirmed_rect().is_none().then_some(POINT {
+                x: clamp_x(point.x),
+                y: clamp_y(point.y),
+            }),
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn cursor_hit(&self, point: POINT) -> Hit {
         self.cursor_hit_with_dpi(point, |_| 96)
@@ -671,5 +710,85 @@ mod tests {
                 Some((start.x, start.y, end.x, end.y))
             );
         }
+    }
+
+    #[test]
+    fn loupe_stays_on_the_resized_edge_when_the_pointer_passes_a_corner() {
+        for (grab, pointer, expected) in [
+            (point(70, 40), point(85, 75), point(84, 59)),
+            (point(20, 40), point(8, 10), point(8, 20)),
+            (point(45, 60), point(90, 70), point(69, 69)),
+            (point(45, 20), point(5, 10), point(20, 10)),
+        ] {
+            let mut selection = ready();
+            selection.begin(grab);
+            selection.update(pointer);
+            assert_eq!(selection.loupe_anchor(pointer), Some(expected));
+        }
+    }
+
+    #[test]
+    fn loupe_anchors_to_pointer_before_confirmation_and_to_resized_edges_during_resize() {
+        let mut selection = Selection::new(400, 300);
+        assert_eq!(selection.loupe_anchor(point(75, 60)), Some(point(75, 60)));
+
+        // Hovering a window preview before confirming keeps the loupe at the pointer.
+        assert!(selection.preview_window(Some(RECT {
+            left: 20,
+            top: 20,
+            right: 200,
+            bottom: 160,
+        })));
+        assert_eq!(selection.loupe_anchor(point(80, 70)), Some(point(80, 70)));
+
+        // Pressing before crossing the drag threshold keeps the loupe visible.
+        selection.begin_with_window(point(50, 50), Some(window()), point(4, 4));
+        assert_eq!(selection.loupe_anchor(point(51, 51)), Some(point(51, 51)));
+
+        // Free-dragging a region keeps the loupe visible until released.
+        selection.update(point(180, 140));
+        assert_eq!(
+            selection.loupe_anchor(point(180, 140)),
+            Some(point(180, 140))
+        );
+        selection.end(point(180, 140));
+        assert_eq!(selection.loupe_anchor(point(180, 140)), None);
+
+        // Grabbing the right edge 4 px off-center still anchors the loupe to the actual edge (right - 1).
+        selection.begin(point(184, 95));
+        assert_eq!(selection.loupe_anchor(point(184, 95)), Some(point(179, 95)));
+        selection.update(point(204, 110));
+        assert_eq!(
+            selection.loupe_anchor(point(204, 110)),
+            Some(point(199, 110))
+        );
+        selection.end(point(204, 110));
+        assert_eq!(selection.loupe_anchor(point(204, 110)), None);
+
+        // Grabbing the bottom-right corner 4 px off-center anchors both axes to the actual corner.
+        selection.begin(point(204, 144));
+        assert_eq!(
+            selection.loupe_anchor(point(204, 144)),
+            Some(point(199, 139))
+        );
+        selection.update(point(214, 154));
+        assert_eq!(
+            selection.loupe_anchor(point(214, 154)),
+            Some(point(209, 149))
+        );
+        selection.end(point(214, 154));
+        assert_eq!(selection.loupe_anchor(point(214, 154)), None);
+
+        // Moving the whole selection keeps the loupe hidden.
+        selection.begin(point(120, 100));
+        assert_eq!(selection.loupe_anchor(point(120, 100)), None);
+        selection.update(point(140, 110));
+        assert_eq!(selection.loupe_anchor(point(140, 110)), None);
+        selection.end(point(140, 110));
+        assert_eq!(selection.loupe_anchor(point(140, 110)), None);
+
+        // Clicking outside to start a fresh selection shows the loupe again.
+        selection.begin_with_window(point(10, 10), None, point(4, 4));
+        assert_eq!(selection.loupe_anchor(point(10, 10)), Some(point(10, 10)));
     }
 }

@@ -245,6 +245,12 @@ pub(crate) fn tool_clear() -> &'static str {
         "표시 모두 지우기"
     )
 }
+pub(crate) fn picker_copy_hint() -> &'static str {
+    tr!("Copy", "复制", "複製", "コピー", "복사")
+}
+pub(crate) fn picker_copy_retry() -> &'static str {
+    tr!("Retry", "重试", "重試", "再試行", "재시도")
+}
 
 // --- OCR row & status ---
 

@@ -150,6 +150,7 @@ pub(super) unsafe fn toggle(hwnd: HWND, state: &State) -> Result<()> {
     let Some(rect) = state.selection.get().confirmed_rect() else {
         return Ok(());
     };
+    picker::hide(hwnd, state);
     state.annotations.borrow_mut().deselect();
     state.annotations.borrow_mut().tool = None;
     let mut image = state.screen.crop(rect)?;

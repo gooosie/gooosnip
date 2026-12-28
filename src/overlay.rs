@@ -1,4 +1,5 @@
 mod ocr;
+mod picker;
 use std::{
     cell::{Cell, RefCell},
     mem::size_of,
@@ -8,13 +9,16 @@ use std::{
 use windows::{
     core::{w, Error, Result, HSTRING},
     Win32::{
-        Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM},
+        Foundation::{BOOL, COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM},
         Graphics::Gdi::*,
         System::{LibraryLoader::GetModuleHandleW, Threading::GetCurrentThreadId},
         UI::{
             Controls::{EM_LIMITTEXT, EM_LINESCROLL, EM_SCROLLCARET, EM_SETMARGINS, EM_UNDO},
             HiDpi::{GetDpiForMonitor, GetDpiForSystem, MDT_EFFECTIVE_DPI},
-            Input::Ime::{ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, GCS_COMPSTR},
+            Input::Ime::{
+                ImmAssociateContext, ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext,
+                GCS_COMPSTR, HIMC,
+            },
             Input::KeyboardAndMouse::{
                 GetCapture, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_BACK, VK_CONTROL,
                 VK_DELETE, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_MENU, VK_RETURN, VK_RIGHT, VK_SHIFT,
@@ -55,10 +59,13 @@ pub(crate) enum OutputTarget {
 
 struct State {
     screen: CapturedScreen,
+    monitors: Vec<RECT>,
     cursors: PointerCursors,
+    loupe: Cell<Option<picker::Loupe>>,
     dimmed: Bitmap,
     buffer: Bitmap,
     tooltip_fonts: RefCell<Vec<TooltipFont>>,
+    loupe_fonts: RefCell<Vec<picker::LoupeFonts>>,
     selection: Cell<Selection>,
     window_targets: WindowTargets,
     drag_threshold: POINT,
@@ -101,6 +108,22 @@ impl State {
         };
         draw(&fonts[index])
     }
+
+    fn with_loupe_fonts<T>(
+        &self,
+        dpi: i32,
+        draw: impl FnOnce(&picker::LoupeFonts) -> Result<T>,
+    ) -> Result<T> {
+        let dpi = dpi.clamp(96, 768);
+        let mut fonts = self.loupe_fonts.borrow_mut();
+        let index = if let Some(index) = fonts.iter().position(|font| font.dpi == dpi) {
+            index
+        } else {
+            fonts.push(picker::LoupeFonts::for_dpi(dpi)?);
+            fonts.len() - 1
+        };
+        draw(&fonts[index])
+    }
 }
 
 struct AnnotationSurface {
@@ -113,7 +136,7 @@ struct AnnotationSurface {
     bitmap: Bitmap,
 }
 impl AnnotationSurface {
-    fn animate(&self, seconds: f32, hwnd: HWND) -> Result<()> {
+    fn animate(&self, seconds: f32, hwnd: HWND, mut loupe: Option<picker::Loupe>) -> Result<()> {
         let len = crate::capture::pixel_len(
             self.rect.right - self.rect.left,
             self.rect.bottom - self.rect.top,
@@ -132,6 +155,10 @@ impl AnnotationSurface {
             r.right += self.rect.left;
             r.top += self.rect.top;
             r.bottom += self.rect.top;
+            if let Some(panel) = loupe.filter(|panel| panel.samples_region(r)) {
+                panel.invalidate(hwnd);
+                loupe = None;
+            }
             unsafe {
                 let _ = InvalidateRect(hwnd, Some(&r), false);
             }
@@ -170,27 +197,28 @@ fn select_region(screen: CapturedScreen) -> Result<Option<SelectionOutput>> {
         .map_err(|e| Error::new(windows::Win32::Foundation::E_FAIL, e.to_string()))?;
     select_region_with_ocr(screen, service.client(), HWND::default())
 }
-pub(crate) fn select_region_with_ocr(
+
+fn prepare_overlay(
     screen: CapturedScreen,
     ocr_client: crate::ocr_service::Client,
     clipboard_owner: HWND,
-) -> Result<Option<SelectionOutput>> {
-    crate::i18n::sync_system_language();
-    theme::sync_system_theme();
+) -> Result<Box<State>> {
     // Snapshot before creating the overlay; hit testing must see the same
     // windows as the frozen screenshot, never this full-screen popup itself.
     let window_targets = WindowTargets::snapshot(screen.x, screen.y, screen.width, screen.height);
-    let instance = HINSTANCE(unsafe { GetModuleHandleW(None)? }.0);
-    let class = WindowClass::register(instance)?;
+    let monitors = snapshot_monitors(&screen);
     let dimmed = Bitmap::dimmed(&screen)?;
     let (buffer, buffer_bits) = Bitmap::new(screen.width, screen.height)?;
     let selection = Selection::new(screen.width, screen.height);
     let state = Box::new(State {
         screen,
-        cursors: PointerCursors::load(class.cursor.0)?,
+        monitors,
+        cursors: PointerCursors::load()?,
+        loupe: Cell::new(None),
         dimmed,
         buffer,
         tooltip_fonts: RefCell::new(Vec::new()),
+        loupe_fonts: RefCell::new(Vec::new()),
         selection: Cell::new(selection),
         window_targets,
         drag_threshold: unsafe {
@@ -226,6 +254,19 @@ pub(crate) fn select_region_with_ocr(
         selection.preview_window(state.window_targets.at(point));
         state.selection.set(selection);
     }
+    Ok(state)
+}
+
+pub(crate) fn select_region_with_ocr(
+    screen: CapturedScreen,
+    ocr_client: crate::ocr_service::Client,
+    clipboard_owner: HWND,
+) -> Result<Option<SelectionOutput>> {
+    crate::i18n::sync_system_language();
+    theme::sync_system_theme();
+    let instance = HINSTANCE(unsafe { GetModuleHandleW(None)? }.0);
+    let _class = WindowClass::register(instance)?;
+    let state = prepare_overlay(screen, ocr_client, clipboard_owner)?;
     // state is boxed before passing its address, and outlives Window's Drop.
     let window = Window(unsafe {
         CreateWindowExW(
@@ -256,9 +297,14 @@ pub(crate) fn select_region_with_ocr(
             state.screen.height,
             SWP_SHOWWINDOW,
         )?;
+        // Keep single-key shortcuts (C/R/A/P/T/V/M/O) reliable under CJK IMEs
+        // without affecting the child EDIT control created for text annotations.
+        let _ = ImmAssociateContext(window.0, HIMC::default());
         let _ = SetForegroundWindow(window.0);
         let _ = SetFocus(window.0);
-        SetCursor(state.cursors.draw);
+        let point = cursor_position(&state)?;
+        picker::sync(window.0, &state, point)?;
+        update_cursor(&state, point)?;
         let _ = UpdateWindow(window.0);
     }
 
@@ -369,7 +415,7 @@ unsafe fn handle_message(
                     let now = Instant::now();
                     if now >= surface.next_frame.get() {
                         let seconds = now.duration_since(state.animation_start).as_secs_f32();
-                        surface.animate(seconds, hwnd)?;
+                        surface.animate(seconds, hwnd, state.loupe.get())?;
                         state.particle_time.set(seconds);
                         // Leave time for input and painting on slower machines.
                         // Fast frames still run at the normal 33 ms cadence.
@@ -379,6 +425,16 @@ unsafe fn handle_message(
             }
         }
         WM_KEYDOWN if state.ocr.borrow().is_some() => ocr::key(hwnd, state, wparam)?,
+        WM_KEYDOWN
+            if wparam.0 == 0x43
+                && state.loupe.get().is_some()
+                && GetKeyState(VK_CONTROL.0 as i32) >= 0
+                && GetKeyState(VK_MENU.0 as i32) >= 0 =>
+        {
+            if lparam.0 & (1 << 30) == 0 {
+                picker::copy(hwnd, state, crate::clipboard::copy_text);
+            }
+        }
         WM_SYSKEYDOWN if wparam.0 == VK_ESCAPE.0 as usize && state.ocr.borrow().is_some() => {
             ocr::stop(hwnd, state)
         }
@@ -540,6 +596,7 @@ unsafe fn handle_message(
                 dpi_at,
             );
             state.selection.set(selection);
+            picker::sync(hwnd, state, point)?;
             update_cursor(state, point)?;
             SetCapture(hwnd);
             let _ = InvalidateRect(hwnd, None, false);
@@ -595,6 +652,7 @@ unsafe fn handle_message(
                 state.selection.set(selection);
                 let _ = InvalidateRect(hwnd, None, false);
             }
+            picker::sync(hwnd, state, point)?;
             update_cursor(state, point)?;
         }
         WM_LBUTTONUP if state.pressed_button.get().is_some() => {
@@ -665,6 +723,7 @@ unsafe fn handle_message(
             let mut selection = state.selection.get();
             selection.end(point);
             state.selection.set(selection);
+            picker::sync(hwnd, state, point)?;
             // Commit the edit before releasing capture: WM_CAPTURECHANGED is
             // synchronous and must not cancel a normally completed drag.
             if GetCapture() == hwnd {
@@ -783,7 +842,9 @@ unsafe fn handle_message(
                 let _ = update_cursor(state, cursor_position(state)?);
             }
         }
-        WM_KILLFOCUS if IsChild(hwnd, HWND(wparam.0 as *mut _)).as_bool() => {}
+        WM_KILLFOCUS if IsChild(hwnd, HWND(wparam.0 as *mut _)).as_bool() => {
+            picker::hide(hwnd, state);
+        }
         WM_KILLFOCUS | WM_CANCELMODE if state.saving.get() => {}
         WM_ACTIVATE if wparam.0 & 0xffff == WA_INACTIVE as usize && !state.saving.get() => {
             finish(hwnd, state, None)
@@ -920,13 +981,13 @@ unsafe fn update_cursor(state: &State, point: POINT) -> Result<()> {
         });
         let inside = clip.is_some_and(|rect| crate::toolbar::contains(rect, point));
         SetCursor(if let Some(hit) = hit {
-            state.cursors.for_hit(hit.cursor())
+            state.cursors.for_hit(hit.cursor(), state, point)
         } else if !inside || tool == Tool::Select {
             state.cursors.arrow
         } else if tool == Tool::Text {
             state.cursors.ibeam
         } else {
-            state.cursors.draw
+            state.cursors.draw.at(state, point)
         });
         return Ok(());
     }
@@ -936,6 +997,8 @@ unsafe fn update_cursor(state: &State, point: POINT) -> Result<()> {
                 .selection
                 .get()
                 .cursor_hit_with_dpi(point, |center| monitor_dpi_at(&state.screen, center)),
+            state,
+            point,
         ),
     );
     Ok(())
@@ -1044,6 +1107,7 @@ unsafe fn perform_action(hwnd: HWND, state: &State, action: Action) -> Result<()
     }
     // The dialog disables its owner and sends focus/cancel notifications. Keep
     // the frozen selection alive until the modal dialog has returned.
+    picker::hide(hwnd, state);
     state.saving.set(true);
     let guard = SaveDialogGuard(&state.saving);
     let path = crate::save::choose_path(hwnd);
@@ -1719,6 +1783,7 @@ fn paint_frame(paint: &Paint, state: &State) -> Result<()> {
                 })?;
             }
         }
+        picker::paint(buffer.dc(), state)?;
         // Only this final blit touches the window DC; erase is suppressed.
         let rect = paint.info.rcPaint;
         if rect.right > rect.left && rect.bottom > rect.top {
@@ -1952,6 +2017,93 @@ fn monitor_at(screen: &CapturedScreen, point: POINT) -> Result<MonitorContext> {
         bounds,
         dpi: monitor_dpi(monitor),
     })
+}
+
+fn snapshot_monitors(screen: &CapturedScreen) -> Vec<RECT> {
+    struct Collector<'a> {
+        screen: &'a CapturedScreen,
+        rects: Vec<RECT>,
+    }
+    unsafe extern "system" fn collect(
+        _monitor: HMONITOR,
+        _dc: HDC,
+        rect: *mut RECT,
+        data: LPARAM,
+    ) -> BOOL {
+        if let Some(rc) = rect.as_ref() {
+            let state = &mut *(data.0 as *mut Collector<'_>);
+            let local = RECT {
+                left: (rc.left - state.screen.x).max(0),
+                top: (rc.top - state.screen.y).max(0),
+                right: (rc.right - state.screen.x).min(state.screen.width),
+                bottom: (rc.bottom - state.screen.y).min(state.screen.height),
+            };
+            if local.right > local.left && local.bottom > local.top {
+                state.rects.push(local);
+            }
+        }
+        BOOL(1)
+    }
+    let mut collector = Collector {
+        screen,
+        rects: Vec::new(),
+    };
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            None,
+            None,
+            Some(collect),
+            LPARAM((&mut collector as *mut Collector<'_>) as isize),
+        );
+    }
+    if collector.rects.is_empty() {
+        collector.rects.push(RECT {
+            left: 0,
+            top: 0,
+            right: screen.width,
+            bottom: screen.height,
+        });
+    }
+    collector.rects
+}
+
+fn dimensions_avoid_rect(state: &State) -> Result<Option<RECT>> {
+    let Some(selection) = state.selection.get().rect() else {
+        return Ok(None);
+    };
+    let w = selection.right - selection.left;
+    let h = selection.bottom - selection.top;
+    if w <= 0 || h <= 0 {
+        return Ok(None);
+    }
+    let monitor = monitor_at(
+        &state.screen,
+        POINT {
+            x: selection.left,
+            y: selection.top,
+        },
+    )?;
+    let bounds = monitor.bounds;
+    let dpi = monitor.dpi;
+    let digits = w.to_string().len() + h.to_string().len();
+    let width = (((digits as i32 * 7 + 52) * dpi) / 96).min(bounds.right - bounds.left);
+    let height = ((27 * dpi) / 96).min(bounds.bottom - bounds.top);
+    let gap = (8 * dpi) / 96;
+    let left = selection.left.clamp(bounds.left, bounds.right - width);
+    let top = (if selection.top - gap - height >= bounds.top {
+        selection.top - gap - height
+    } else if selection.bottom + gap + height <= bounds.bottom {
+        selection.bottom + gap
+    } else {
+        selection.top + gap
+    })
+    .clamp(bounds.top, bounds.bottom - height);
+    Ok(Some(RECT {
+        left,
+        top,
+        right: left + width,
+        bottom: top + height,
+    }))
 }
 
 #[cfg(test)]
@@ -2745,11 +2897,9 @@ impl Drop for Paint {
     }
 }
 
-struct SelectionCursor(HCURSOR);
-
 // The sizing/move cursors are shared system resources and must not be freed.
 struct PointerCursors {
-    draw: HCURSOR,
+    draw: picker::Crosshairs,
     hand: HCURSOR,
     arrow: HCURSOR,
     ibeam: HCURSOR,
@@ -2761,10 +2911,10 @@ struct PointerCursors {
 }
 
 impl PointerCursors {
-    fn load(draw: HCURSOR) -> Result<Self> {
+    fn load() -> Result<Self> {
         unsafe {
             Ok(Self {
-                draw,
+                draw: picker::Crosshairs::new()?,
                 hand: LoadCursorW(None, IDC_HAND)?,
                 arrow: LoadCursorW(None, IDC_ARROW)?,
                 ibeam: LoadCursorW(None, IDC_IBEAM)?,
@@ -2777,9 +2927,9 @@ impl PointerCursors {
         }
     }
 
-    fn for_hit(&self, hit: Hit) -> HCURSOR {
+    fn for_hit(&self, hit: Hit, state: &State, point: POINT) -> HCURSOR {
         match hit {
-            Hit::Draw => self.draw,
+            Hit::Draw => self.draw.at(state, point),
             Hit::Move => self.move_selection,
             Hit::Left | Hit::Right => self.horizontal,
             Hit::Top | Hit::Bottom => self.vertical,
@@ -2789,80 +2939,24 @@ impl PointerCursors {
     }
 }
 
-impl SelectionCursor {
-    fn new() -> Result<Self> {
-        // The stock IDC_CROSS uses inverted pixels: 127 becomes 128, making
-        // it disappear on our 50%-dimmed white background. Use opaque white
-        // strokes with a black outline, leaving all other pixels transparent.
-        const SIZE: usize = 32;
-        const CENTER: usize = 15;
-        let mut and_mask = [0xffu8; SIZE * SIZE / 8];
-        let mut xor_mask = [0u8; SIZE * SIZE / 8];
-        for y in 0..SIZE {
-            for x in 0..SIZE {
-                let outline = ((3..=27).contains(&x) && y.abs_diff(CENTER) <= 1)
-                    || ((3..=27).contains(&y) && x.abs_diff(CENTER) <= 1);
-                if !outline {
-                    continue;
-                }
-                let index = y * (SIZE / 8) + x / 8;
-                let bit = 0x80u8 >> (x % 8);
-                and_mask[index] &= !bit;
-                let white = ((4..=26).contains(&x) && y == CENTER)
-                    || ((4..=26).contains(&y) && x == CENTER);
-                if white {
-                    xor_mask[index] |= bit;
-                }
-            }
-        }
-        Ok(Self(unsafe {
-            CreateCursor(
-                None,
-                CENTER as i32,
-                CENTER as i32,
-                SIZE as i32,
-                SIZE as i32,
-                and_mask.as_ptr().cast(),
-                xor_mask.as_ptr().cast(),
-            )?
-        }))
-    }
-}
-
-impl Drop for SelectionCursor {
-    fn drop(&mut self) {
-        unsafe {
-            if GetCursor() == self.0 {
-                if let Ok(arrow) = LoadCursorW(None, IDC_ARROW) {
-                    SetCursor(arrow);
-                }
-            }
-            let _ = DestroyCursor(self.0);
-        }
-    }
-}
-
 struct WindowClass {
     instance: HINSTANCE,
-    cursor: SelectionCursor,
 }
 
 impl WindowClass {
     fn register(instance: HINSTANCE) -> Result<Self> {
-        let cursor = SelectionCursor::new()?;
         let class = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
             style: CS_DBLCLKS,
             lpfnWndProc: Some(window_proc),
             hInstance: instance,
-            hCursor: cursor.0,
             lpszClassName: CLASS_NAME,
             ..Default::default()
         };
         if unsafe { RegisterClassExW(&class) } == 0 {
             return Err(Error::from_win32());
         }
-        Ok(Self { instance, cursor })
+        Ok(Self { instance })
     }
 }
 
@@ -3730,10 +3824,10 @@ mod tests {
 
     #[test]
     fn selection_cursor_is_visible_on_dimmed_white_and_other_backgrounds() -> Result<()> {
-        let owned = SelectionCursor::new()?;
-        let cursors = PointerCursors::load(owned.0)?;
+        let cursors = PointerCursors::load()?;
         for (name, cursor) in [
-            ("crosshair", cursors.draw),
+            ("white crosshair", cursors.draw.get(false)),
+            ("black crosshair", cursors.draw.get(true)),
             ("move", cursors.move_selection),
             ("horizontal", cursors.horizontal),
             ("vertical", cursors.vertical),
@@ -3876,6 +3970,57 @@ mod tests {
                     draw_toolbar_state(target.dc(), &toolbar, &font, hover, None, &doc)?;
                 }
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn detaching_ime_from_overlay_preserves_child_text_editor_ime() -> Result<()> {
+        let parent = Window(unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("STATIC"),
+                None,
+                WS_POPUP | WS_CLIPCHILDREN,
+                0,
+                0,
+                320,
+                240,
+                None,
+                None,
+                None,
+                None,
+            )?
+        });
+        unsafe {
+            let _ = ImmAssociateContext(parent.0, HIMC::default());
+        }
+        let parent_ime = unsafe { ImmGetContext(parent.0) };
+        assert!(parent_ime.0.is_null(), "overlay window should not use IME");
+
+        let edit = Window(unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("EDIT"),
+                None,
+                WS_CHILD,
+                10,
+                10,
+                120,
+                30,
+                parent.0,
+                HMENU(1001usize as *mut _),
+                None,
+                None,
+            )?
+        });
+        let edit_ime = unsafe { ImmGetContext(edit.0) };
+        assert!(
+            !edit_ime.0.is_null(),
+            "child EDIT control must keep its IME context for CJK text annotations"
+        );
+        unsafe {
+            let _ = ImmReleaseContext(edit.0, edit_ime);
         }
         Ok(())
     }
